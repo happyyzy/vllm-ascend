@@ -392,6 +392,65 @@ def test_shared_experts_part2_applies_optional_gate(with_gate):
     torch.testing.assert_close(output, expected)
 
 
+def test_unquantized_shared_experts_do_not_wait_for_combine(monkeypatch):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner._shared_experts = SimpleNamespace(
+        gate_up_proj=object(),
+        down_proj=object(),
+        act_fn=nn.Identity(),
+    )
+    runner.quant_type = QuantType.NONE
+    runner.multistream_overlap_shared_expert = True
+
+    hidden_states = torch.randn(2, 4)
+    part1_out = torch.randn(2, 8)
+    shared_out = torch.randn(2, 4)
+    runner._shared_experts_part1 = MagicMock(return_value=part1_out)
+    runner._shared_experts_part2 = MagicMock(return_value=shared_out)
+
+    current_stream = MagicMock()
+    side_stream = object()
+    monkeypatch.setattr(fused_moe_module.torch.npu, "current_stream", lambda: current_stream)
+    monkeypatch.setattr(
+        fused_moe_module,
+        "npu_stream_switch",
+        lambda *args, **kwargs: nullcontext(),
+    )
+    monkeypatch.setattr(
+        fused_moe_module,
+        "shared_experts_calculation_stream",
+        lambda: side_stream,
+    )
+    monkeypatch.setattr(
+        fused_moe_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            flash_comm_v1_enabled=False,
+            moe_comm_type=None,
+        ),
+    )
+
+    before_routed = object()
+    before_dispatch = object()
+    before_combine = object()
+    result = runner._forward_shared_experts(
+        hidden_states,
+        fused_moe_module.FusedMoEEvents(
+            before_routed_experts=before_routed,
+            before_dispatch=before_dispatch,
+            before_combine=before_combine,
+        ),
+    )
+
+    assert result is shared_out
+    assert [call.args[0] for call in current_stream.wait_event.call_args_list] == [
+        before_routed,
+        before_dispatch,
+    ]
+    current_stream.wait_stream.assert_called_once_with(side_stream)
+
+
 def test_unquantized_shared_situ_uses_split_bf16_path(monkeypatch):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)

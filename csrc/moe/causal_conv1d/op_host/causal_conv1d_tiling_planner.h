@@ -22,57 +22,40 @@ using namespace Ops::Transformer::OpTiling;
 inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *context, int64_t batch, int64_t dim,
                                                         uint32_t coreNum)
 {
-    const int64_t candidates[] = {4096, 2048, 1024, 512, 384, 192};
-
-    auto chooseOnce = [&](bool requireExactDiv) -> DimTileChoice {
-        DimTileChoice bestOver;
-        int64_t bestOverGap = std::numeric_limits<int64_t>::max();
-        DimTileChoice bestUnder;
-
-        for (int64_t baseDim : candidates) {
-            if (baseDim <= 0) {
-                continue;
-            }
-            if (requireExactDiv && (dim % baseDim != 0)) {
-                continue;
-            }
-
-            const int64_t baseDimCnt = requireExactDiv ? (dim / baseDim) : CeilDivInt64(dim, baseDim);
-            const int64_t gridSize = batch * baseDimCnt;
-            if (gridSize <= 0) {
-                continue;
-            }
-
-            OP_LOGD(context,
-                    "DimTile(update) candidate[%s]: baseDim[%ld], baseDimCnt[%ld], gridSize[%ld], coreNum[%u].",
-                    requireExactDiv ? "exact" : "tail", baseDim, baseDimCnt, gridSize, coreNum);
-            if (gridSize >= static_cast<int64_t>(coreNum)) {
-                const int64_t gap = gridSize - static_cast<int64_t>(coreNum);
-                if (gap < bestOverGap) {
-                    // bestOver = {baseDim, baseDimCnt, gridSize};
-                    bestOver.baseDim = baseDim;
-                    bestOver.baseDimCnt = baseDimCnt;
-                    bestOver.gridSize = gridSize;
-                    bestOverGap = gap;
-                }
-            } else if (gridSize > bestUnder.gridSize ||
-                       (gridSize == bestUnder.gridSize && baseDim < bestUnder.baseDim)) {
-                // bestUnder = {baseDim, baseDimCnt, gridSize};
-                bestUnder.baseDim = baseDim;
-                bestUnder.baseDimCnt = baseDimCnt;
-                bestUnder.gridSize = gridSize;
-            }
-        }
-
-        return (bestOver.baseDim != 0) ? bestOver : bestUnder;
-    };
-
-    DimTileChoice result = chooseOnce(true);
-    if (result.baseDim == 0) {
-        result = chooseOnce(false);
+    (void)context;
+    DimTileChoice result;
+    if (batch <= 0 || dim <= 0 || coreNum == 0) {
+        return result;
     }
-    OP_LOGD(context, "DimTile(update) chosen: baseDim[%ld], baseDimCnt[%ld], gridSize[%ld].", result.baseDim,
-            result.baseDimCnt, result.gridSize);
+
+    int64_t bestWaveCount = std::numeric_limits<int64_t>::max();
+    int64_t bestActiveCoreNum = 0;
+    int64_t bestTailSize = std::numeric_limits<int64_t>::max();
+    const int64_t maxBaseDim = std::min<int64_t>(dim, MAX_DIM_TILE_SIZE);
+
+    for (int64_t baseDim = DIM_ALIGN_ELEMS; baseDim <= maxBaseDim; baseDim += DIM_ALIGN_ELEMS) {
+        const int64_t baseDimCnt = CeilDivInt64(dim, baseDim);
+        const int64_t gridSize = batch * baseDimCnt;
+        const int64_t waveCount = CeilDivInt64(gridSize, static_cast<int64_t>(coreNum));
+        const int64_t activeCoreNum = std::min<int64_t>(gridSize, static_cast<int64_t>(coreNum));
+        const int64_t tailSize = baseDim * baseDimCnt - dim;
+
+        if (waveCount < bestWaveCount ||
+            (waveCount == bestWaveCount && activeCoreNum > bestActiveCoreNum) ||
+            (waveCount == bestWaveCount && activeCoreNum == bestActiveCoreNum && tailSize < bestTailSize)) {
+            result.baseDim = baseDim;
+            result.baseDimCnt = baseDimCnt;
+            result.gridSize = gridSize;
+            bestWaveCount = waveCount;
+            bestActiveCoreNum = activeCoreNum;
+            bestTailSize = tailSize;
+        }
+    }
+
+    OP_LOGD(context,
+            "DimTile(update) chosen: baseDim[%ld], baseDimCnt[%ld], gridSize[%ld], waves[%ld], activeCores[%ld], "
+            "tail[%ld].",
+            result.baseDim, result.baseDimCnt, result.gridSize, bestWaveCount, bestActiveCoreNum, bestTailSize);
     return result;
 }
 

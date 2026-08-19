@@ -882,9 +882,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # dispatch communication.
                 maybe_wait_event(fused_moe_evts.before_dispatch)
                 part1_out = self._shared_experts_part1(hidden_states)
-                # Execute the down projection concurrently with the combine
-                # communication.
-                maybe_wait_event(fused_moe_evts.before_combine)
+                # Continue while routed experts execute instead of waiting for
+                # the combine communication.
                 shared_out = self._shared_experts_part2(hidden_states, part1_out)
 
         # Make sure the default stream waits for the shared experts stream to

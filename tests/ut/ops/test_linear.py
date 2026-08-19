@@ -12,6 +12,7 @@ from vllm_ascend.ops.linear import (
     AscendReplicatedLinear,
     AscendRowParallelLinear,
     AscendUnquantizedLinearMethod,
+    _should_keep_nd_for_skinny_weight,
 )
 
 
@@ -86,6 +87,19 @@ class TestAscendUnquantizedLinearMethod(TestBase):
         mock_get_config.return_value = mock_config
         self.method.process_weights_after_loading(self.layer)
         mock_format_cast.assert_called_once()
+
+    def test_skinny_weight_layout_eligibility(self):
+        cases = [
+            ((2048, 1), True),
+            ((1, 2048), True),
+            ((1, 1), True),
+            ((2048, 2048), False),
+            ((2048,), False),
+        ]
+        for shape, expected in cases:
+            with self.subTest(shape=shape):
+                weight = torch.empty(shape)
+                self.assertEqual(_should_keep_nd_for_skinny_weight(weight), expected)
 
 
 class TestAscendRowParallelLinear(BaseLinearTest):

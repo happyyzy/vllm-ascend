@@ -37,6 +37,15 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import extract_last_width
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        del act_dtype
+        weight = self.conv1d.weight
+        packed_weight = weight.view(weight.size(0), weight.size(2)).transpose(0, 1).contiguous()
+        if "_conv1d_weight_t" in self._buffers:
+            self._conv1d_weight_t = packed_weight
+        else:
+            self.register_buffer("_conv1d_weight_t", packed_weight, persistent=False)
+
     def _split_ba_for_tp(self, ba: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if hasattr(self, "split_ba"):
             return self.split_ba(ba)
@@ -180,7 +189,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         a = a[:num_actual_tokens]
 
         # 1. Convolution sequence transformation
-        conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        conv_weights = getattr(self, "_conv1d_weight_t", None)
+        if conv_weights is None:
+            weight = self.conv1d.weight
+            conv_weights = weight.view(weight.size(0), weight.size(2)).transpose(0, 1)
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
@@ -194,7 +206,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
-            conv_weights_T = conv_weights.transpose(0, 1)
             activation_num = 1 if self.activation else 0
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
@@ -202,7 +213,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             torch.ops._C_ascend.npu_causal_conv1d_custom(
                 output_spec,
                 mixed_qkv_spec,
-                conv_weights_T,
+                conv_weights,
                 conv_state=self_kv_cache[0],
                 bias_opt=self.conv1d.bias,
                 query_start_loc_opt=spec_query_start_loc_device,
@@ -223,12 +234,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 cache_indices_opt = non_spec_causal_conv1d_meta.cache_indices
                 initial_state_mode_opt = non_spec_causal_conv1d_meta.initial_state_mode
                 if get_pcp_group().world_size > 1:
-                    conv_weights_T = conv_weights.transpose(0, 1)
                     activation_num = 1 if self.activation else 0
                     non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
                     assert non_spec_query_start_loc is not None
                     non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
-                    width = conv_weights.shape[1]
+                    width = conv_weights.shape[0]
                     state_len = width - 1
                     num_seqs = non_spec_query_start_loc.shape[0] - 1
                     prefill_seq_offset = max(0, num_seqs - attn_metadata.num_prefills)
@@ -249,7 +259,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     torch.ops._C_ascend.npu_causal_conv1d_custom(
                         mixed_qkv_non_spec_output,
                         mixed_qkv_non_spec,
-                        conv_weights_T,
+                        conv_weights,
                         conv_state=self_kv_cache[0],
                         bias_opt=self.conv1d.bias,
                         query_start_loc_opt=query_start_loc_opt,
@@ -266,13 +276,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             -1, ...
                         ].transpose(-1, -2)
                 else:
-                    conv_weights_T = conv_weights.transpose(0, 1)
                     activation_num = 1 if self.activation else 0
                     mixed_qkv_non_spec_output = torch.empty_like(mixed_qkv_non_spec)
                     torch.ops._C_ascend.npu_causal_conv1d_custom(
                         mixed_qkv_non_spec_output,
                         mixed_qkv_non_spec,
-                        conv_weights_T,
+                        conv_weights,
                         conv_state=self_kv_cache[0],
                         bias_opt=self.conv1d.bias,
                         query_start_loc_opt=query_start_loc_opt,
@@ -285,7 +294,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                     mixed_qkv_non_spec = mixed_qkv_non_spec_output
         elif attn_metadata.num_decodes > 0:
-            conv_weights_T = conv_weights.transpose(0, 1)
             activation_num = 1 if self.activation else 0
             non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
             non_spec_query_start_loc_device = non_spec_causal_conv1d_meta.query_start_loc
@@ -293,7 +301,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             torch.ops._C_ascend.npu_causal_conv1d_custom(
                 output_non_spec,
                 mixed_qkv_non_spec,
-                conv_weights_T,
+                conv_weights,
                 conv_state=self_kv_cache[0],
                 bias_opt=self.conv1d.bias,
                 query_start_loc_opt=non_spec_query_start_loc_device,
@@ -307,6 +315,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = output_non_spec
         else:
             mixed_qkv_non_spec = None
+
+        if (
+            spec_sequence_masks is None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes > 0
+        ):
+            core_attn_out[:num_actual_tokens] = torch.ops._C_ascend.npu_fused_gdn_decode(
+                mixed_qkv_non_spec,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                non_spec_state_indices_tensor[:num_actual_tokens],
+                self.head_k_dim**-0.5,
+            ).squeeze(1)
+            maybe_save_kv_layer_to_connector("", [])
+            return
 
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
         query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)

@@ -27,6 +27,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
 from vllm_ascend.ops.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
+    GDNDecodeMetadata,
     GDNPrefillMetadata,
 )
 
@@ -55,6 +56,7 @@ class _GDNForwardWrapper(nn.Module):
     forward = AscendGatedDeltaNetAttention.forward
     _forward_core = AscendGatedDeltaNetAttention._forward_core
     _split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
+    process_weights_after_loading = AscendGatedDeltaNetAttention.process_weights_after_loading
 
     def __init__(self):
         super().__init__()
@@ -67,6 +69,7 @@ class _GDNForwardWrapper(nn.Module):
         self.num_v_heads = 1
         self.tp_size = 1
         self.head_v_dim = 2
+        self.head_k_dim = 2
         self.activation = None
         self.register_buffer("A_log", torch.zeros(1))
         self.register_buffer("dt_bias", torch.zeros(1))
@@ -125,6 +128,85 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
         chunk=Mock(),
     )
     return metadata
+
+
+def _make_decode_metadata(device: torch.device | str = "cpu") -> GDNAttentionMetadata:
+    metadata = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=2,
+        non_spec_state_indices_tensor=torch.tensor([0, 0], dtype=torch.int32, device=device),
+    )
+    metadata.non_spec_decode_metadata = GDNDecodeMetadata(
+        causal_conv1d=GDNCausalConv1dMetadata(
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+            cache_indices=torch.tensor([0, 0], dtype=torch.int32, device=device),
+            initial_state_mode=None,
+        ),
+        actual_seq_lengths=torch.tensor([0, 1, 1], dtype=torch.int32, device=device),
+    )
+    return metadata
+
+
+def test_non_spec_decode_uses_fused_gdn():
+    model = _GDNForwardWrapper()
+    model.process_weights_after_loading(torch.float32)
+    metadata = _make_decode_metadata()
+    forward_context = ForwardContext(
+        no_compile_layers={model.prefix: model},
+        attn_metadata={model.prefix: metadata},
+        slot_mapping={},
+    )
+    mixed_qkv = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    a = torch.zeros(2, 1)
+    b = torch.zeros(2, 1)
+    core_attn_out = torch.zeros(2, 1, 2)
+
+    def causal_conv1d(output_tensor, input_tensor, conv_weights, **kwargs):
+        assert conv_weights is model._conv1d_weight_t
+        assert conv_weights.is_contiguous()
+        del kwargs
+        output_tensor.copy_(input_tensor)
+
+    def fused_gdn(input_tensor, a_tensor, b_tensor, a_log, dt_bias, state, state_indices, scale):
+        del a_tensor, b_tensor, a_log, dt_bias
+        assert state_indices.dtype == torch.int32
+        assert scale == model.head_k_dim**-0.5
+        state.add_(1)
+        return (input_tensor + 2).reshape(2, 1, 1, 2)
+
+    unexpected = AssertionError("legacy GDN decode path was called")
+    with (
+        override_forward_context(forward_context),
+        patch.object(
+            torch.ops._C_ascend,
+            "npu_causal_conv1d_custom",
+            side_effect=causal_conv1d,
+            create=True,
+        ),
+        patch.object(
+            torch.ops._C_ascend,
+            "npu_fused_gdn_decode",
+            side_effect=fused_gdn,
+            create=True,
+        ),
+        patch.object(
+            torch.ops._C_ascend,
+            "npu_recurrent_gated_delta_rule",
+            side_effect=unexpected,
+            create=True,
+        ),
+        patch("vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating", side_effect=unexpected),
+        patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
+    ):
+        model._forward_core(mixed_qkv, b, a, core_attn_out)
+
+    torch.testing.assert_close(core_attn_out.squeeze(1), mixed_qkv + 2)
+    torch.testing.assert_close(model.ssm_state, torch.ones_like(model.ssm_state))
 
 
 def test_connector_observes_updated_gdn_state_for_each_compiled_call():

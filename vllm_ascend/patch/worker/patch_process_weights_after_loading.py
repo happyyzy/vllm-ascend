@@ -21,6 +21,10 @@ def _is_dsa_attention(module: nn.Module) -> bool:
     return module_cls.__module__ == "vllm_ascend.models.layer.attention.layer" and module_cls.__name__ == "DSAAttention"
 
 
+def _requires_ascend_post_load(module: nn.Module) -> bool:
+    return bool(getattr(module, "_vllm_ascend_process_weights_after_loading", False))
+
+
 def ascend_process_weights_after_loading(
     model: nn.Module, model_config: ModelConfig, target_device: torch.device
 ) -> None:
@@ -38,9 +42,11 @@ def ascend_process_weights_after_loading(
     # Initialize post-load attention weights for Attention, MLA, and MM encoder.
     # NOTE: Happens after other modules so we can easily decompress weights.
     for _, module in model.named_modules():
-        if (isinstance(module, (Attention, MLAAttention, MMEncoderAttention)) or _is_dsa_attention(module)) and hasattr(
-            module, "process_weights_after_loading"
-        ):
+        if (
+            isinstance(module, (Attention, MLAAttention, MMEncoderAttention))
+            or _is_dsa_attention(module)
+            or _requires_ascend_post_load(module)
+        ) and hasattr(module, "process_weights_after_loading"):
             # TODO(lucas): see if there is a way to unify the signatures
             # of process_weights_after_loading
             with device_loading_context(module, target_device):
