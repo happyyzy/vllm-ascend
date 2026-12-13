@@ -33,6 +33,7 @@ class _Language:
     int32, int64, float32 = np.int32, np.int64, np.float32
     constexpr = object
     static_range = staticmethod(range)
+    extra = SimpleNamespace(cann=SimpleNamespace(extension=SimpleNamespace(sort=lambda x, dim: np.sort(x, axis=dim))))
     row = 0
 
     def program_id(self, axis):
@@ -155,6 +156,14 @@ def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
     actual = load_cpu_preparation()(compact, positions, lengths, requests, table, heads)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+def test_order_sparse_ids_without_rounding_or_padding():
+    compact = torch.tensor([[2**24 + 1, 0, 2**24, -1, -1, -1]], dtype=torch.int32)
+    length = torch.tensor([2**28])
+    ids, counts, *_ = load_cpu_preparation()(compact, length - 1, length, torch.tensor([0]), torch.zeros(1, 1), 1)
+    assert ids.tolist() == [[[0, 2**24, 2**24 + 1]]]
+    assert counts.item() == 3
 
 
 def test_empty_preparation():

@@ -42,7 +42,7 @@ def reference_prepare(
     sparse_idx = sparse_idx.gather(1, order)
     full_sparse_count = valid.sum(dim=1).to(torch.int32)
     # Sort just the selected IDs, keeping holes and padding after the prefix.
-    for row in torch.where(full_sparse_count == full_blocks)[0]:
+    for row in torch.where((full_sparse_count == full_blocks) | (full_sparse_count == sparse_width))[0]:
         selected = sparse_idx[row, : full_sparse_count[row]]
         selected.copy_(selected.sort().values)
 
