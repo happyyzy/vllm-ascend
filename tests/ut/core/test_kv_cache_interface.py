@@ -188,6 +188,23 @@ def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zer
     assert pool.get_num_free_blocks() == len(old_ids)
 
 
+def test_qsa_ring_recycles_ids_independently_of_shared_pages():
+    from vllm_ascend.core.kv_cache_interface import QsaRingSpec
+
+    register_ascend_kv_cache_specs()
+    spec = QsaRingSpec(block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    shared = BlockPool(2, False, 32)
+    manager = KVCacheSpecRegistry.get_manager_class(spec)(
+        spec, shared, enable_caching=False, kv_cache_group_id=0, scheduler_block_size=32, needs_kv_cache_zeroing=True
+    )
+    (ring,) = manager.allocate_new_blocks("first", 1, 1)
+    assert manager.new_block_ids == [] and shared.get_num_free_blocks() == 1
+    assert manager.get_num_blocks_to_allocate("second", 1, [], 0, 0, 1) > shared.get_num_free_blocks()
+    manager.free("first")
+    assert manager.allocate_new_blocks("second", 1, 1) == [ring]
+    assert shared.get_num_free_blocks() == 1
+
+
 def test_component_major_mla_pd_gate():
     assert supports_component_major_mla_pd(SimpleNamespace(kv_transfer_config=None))
 

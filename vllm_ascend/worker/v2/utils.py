@@ -16,7 +16,7 @@ from vllm_ascend.compilation.acl_graph import (
     weak_ref_workspaces,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import QsaRingSpec, is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
@@ -48,7 +48,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = excluded_cache_components or set()
-        groups = list(attn_groups_iter)
+        # Reusing a shared page must not clear an unrelated live raw-key ring.
+        groups = [group for group in attn_groups_iter if not isinstance(group.kv_cache_spec, QsaRingSpec)]
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}

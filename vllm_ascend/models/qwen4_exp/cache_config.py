@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Final
 
 import regex as re
@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import (
+    QsaRingSpec,
     get_kv_cache_compression_ratio,
 )
 
@@ -644,6 +645,13 @@ def get_qwen4_exp_kv_cache_groups(
     if owners is None:
         return None
     groups = get_default_groups(vllm_config, kv_cache_spec)
+    if vllm_config.kv_transfer_config is None:
+        # The raw-key ring lives in r4. Only external transfers can outlive
+        # the request and require deferred release through the shared pool.
+        kv_cache_spec = kv_cache_spec.copy()
+        for name in owners[2]:
+            spec = kv_cache_spec[name]
+            kv_cache_spec[name] = QsaRingSpec(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
     groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
     local_state = vllm_config.parallel_config.tensor_parallel_size == 1 and vllm_config.kv_transfer_config is None
     groups = _merge_mamba_state_groups(groups, len(owners[0]), local_state=local_state)
