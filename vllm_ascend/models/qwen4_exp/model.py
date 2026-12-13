@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -123,6 +124,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+        elif parallel.tensor_parallel_size == 1 and get_current_hardware_profile().supports(
+            HardwareCapability.QWEN4EXP_GDN_WEIGHT_PREFETCH
+        ):
+            # Warm the next GDN weight while local routed experts complete.
+            # The existing shared stream joins before the next layer starts.
+            for idx in range(self.start_layer + 1, self.end_layer):
+                current = self.layers[idx]
+                if current.layer_type != "linear_attention":
+                    continue
+                shared = self.layers[idx - 1].mlp.experts.ascend_shared_experts
+                if shared is not None and shared.multistream_overlap:
+                    shared.prefetch_projection = current.linear_attn.in_proj_qkvz
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

@@ -121,6 +121,9 @@ class AscendSharedExperts:
     out of the runner.
     """
 
+    # Optional adjacent projection, kept as a module so reloaded weights are used.
+    prefetch_projection: torch.nn.Module | None = None
+
     def __init__(
         self,
         layer: torch.nn.Module,
@@ -751,6 +754,9 @@ class AscendSharedExperts:
         down_input: LinearInput,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
+        if self.prefetch_projection is not None:
+            weight = self.prefetch_projection.weight
+            torch_npu.npu_prefetch(weight, shared_out, weight.nbytes)
         return self._apply_output_gate(hidden_states, shared_out)
 
     def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
