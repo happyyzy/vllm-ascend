@@ -276,7 +276,12 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
         int64_t currM = 0;
-        if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
+        uint32_t expert = groupIdx;
+        if (workspaceSplitConfig.compact) {
+            const uint64_t job = groupListGM.GetValue(groupIdx);
+            expert = static_cast<uint32_t>(job);
+            currM = job >> 32;
+        } else if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
             currM = groupListGM.GetValue(groupIdx);
         } else {
             totalTmp += groupListGM.GetValue(groupIdx);
@@ -285,7 +290,7 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
         int64_t tempM = currM - prevM;
         prevM = currM;
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
-            vecConfig.curGroupIdx = groupIdx;
+            vecConfig.curGroupIdx = expert;
             vecConfig.nextUpdateInterVal = tempM - curStartIdx;
             break;
         }

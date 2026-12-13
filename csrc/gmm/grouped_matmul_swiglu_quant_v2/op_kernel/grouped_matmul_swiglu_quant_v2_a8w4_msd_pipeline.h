@@ -47,6 +47,43 @@ private:
     // 后处理GMMA8W4PostProcess类
     GMMA8W4PostProcess postProcess;
     GlobalTensor<uint64_t> groupListGM;
+
+    static constexpr uint32_t countersPerBlock = ONE_BLK_SIZE / sizeof(uint64_t);
+
+    __aicore__ inline void PackActiveGroups()
+    {
+        const uint32_t size = gmmSwigluQuantV2->groupListLen;
+        const uint32_t capacity = gmmSwigluQuantV2BaseParams->M;
+        TBuf<TPosition::VECCALC> buf;
+        pipe->InitBuffer(buf, Ceil(size, countersPerBlock) * ONE_BLK_SIZE);
+        auto local = buf.Get<uint64_t>();
+        DataCopyExtParams copy{1, static_cast<uint32_t>(size * sizeof(uint64_t)), 0, 0, 0};
+        DataCopyPadExtParams<uint64_t> padding{false, 0, 0, 0};
+        DataCopyPad(local, groupListGM, copy, padding);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        uint32_t count = 0;
+        uint64_t rows = 0;
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint64_t n = local.GetValue(i);
+            if (n != 0) {
+                rows += n;
+                local.SetValue(count++, (rows << 32) | i);
+            }
+        }
+        // Each entry contains an exclusive end row and its original expert ID.
+        // At most M entries precede the (total rows, active experts) footer.
+        local.SetValue(capacity, (rows << 32) | count);
+        GlobalTensor<uint64_t> packed;
+        packed.SetGlobalBuffer((__gm__ uint64_t *)gmAddrParams.groupListGM);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopy(packed, local, Ceil(capacity + 1, countersPerBlock) * countersPerBlock);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        pipe->Reset();
+    }
+
     __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig);
 
     __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
@@ -86,10 +123,26 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
     gmAddrParams.workSpaceOffset3 =
         gmmSwigluQuantV2BaseParams->workSpaceOffset1 + gmmSwigluQuantV2BaseParams->workSpaceOffset2 / 2;
     groupListGM.SetGlobalBuffer((__gm__ uint64_t *)gmAddrParams.groupListGM);
-    // Both the scheduler and the post-processing pass read these counters.
-    constexpr uint32_t countersPerLine = 64 / sizeof(int64_t);
-    for (uint32_t i = 0; i < gmmSwigluQuantV2->groupListLen; i += countersPerLine) {
-        DataCachePreload(groupListGM[i], static_cast<int16_t>(0));
+    const auto &params = *gmmSwigluQuantV2BaseParams;
+    // A single slice leaves the second X bank free. At most one row per AIV
+    // means postprocessing never advances to the next expert on that core.
+    if (params.groupListType == 1 && params.M > 0 && params.M < gmmSwigluQuantV2->groupListLen &&
+        params.M <= params.mLimit && params.M <= params.coreNum * 2 &&
+        Ceil(params.M + 1, countersPerBlock) * ONE_BLK_SIZE <= gmAddrParams.workSpaceOffset1 &&
+        Ceil(gmmSwigluQuantV2->groupListLen, countersPerBlock) * ONE_BLK_SIZE <= TOTAL_UB_SIZE) {
+        workspaceSplitConfig.compact = true;
+        gmAddrParams.groupListGM = workspace + gmAddrParams.workSpaceOffset1;
+        if ASCEND_IS_AIV {
+            if (GetBlockIdx() == 0) {
+                PackActiveGroups();
+            }
+        }
+        groupListGM.SetGlobalBuffer((__gm__ uint64_t *)gmAddrParams.groupListGM);
+    } else {
+        constexpr uint32_t countersPerLine = 64 / sizeof(int64_t);
+        for (uint32_t i = 0; i < gmmSwigluQuantV2->groupListLen; i += countersPerLine) {
+            DataCachePreload(groupListGM[i], static_cast<int16_t>(0));
+        }
     }
     InitWorkSpaceSplitConfig(workspaceSplitConfig);
 }
@@ -113,6 +166,15 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
         }
 
         SyncAll<false>();
+        if (workspaceSplitConfig.compact) {
+            const uint64_t footer = groupListGM.GetValue(gmmSwigluQuantV2BaseParams->M);
+            workspaceSplitConfig.lastLoopTaskSize = footer >> 32;
+            workspaceSplitConfig.rightMatrixExpertEndIndex = static_cast<int64_t>(static_cast<uint32_t>(footer)) - 1;
+            if (workspaceSplitConfig.lastLoopTaskSize == 0) {
+                workspaceSplitConfig.loopCount = 0;
+                break;
+            }
+        }
         // 2.第n次中处理 && 第n+1次前处理 && 第n-1次后处理 并行
         midProcess.Process(workspaceSplitConfig, workspaceSplitLoopIdx);
 
@@ -146,7 +208,9 @@ template <class mmType>
 __aicore__ inline void
 GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig)
 {
-    if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
+    if (workspaceSplitConfig.compact) {
+        workspaceSplitConfig.M = gmmSwigluQuantV2BaseParams->M;
+    } else if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
         workspaceSplitConfig.M = groupListGM.GetValue(gmmSwigluQuantV2->groupListLen - 1);
     } else {
         int64_t totalTmp = 0;

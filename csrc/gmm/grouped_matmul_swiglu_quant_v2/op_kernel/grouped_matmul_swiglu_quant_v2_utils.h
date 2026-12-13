@@ -133,6 +133,7 @@ struct WorkSpaceSplitConfig {
     int64_t notLastTaskSize = 0;
     int64_t lastLoopTaskSize = 0;
     bool isLastLoop = false;
+    bool compact = false;
 };
 
 struct GMAddrParams {

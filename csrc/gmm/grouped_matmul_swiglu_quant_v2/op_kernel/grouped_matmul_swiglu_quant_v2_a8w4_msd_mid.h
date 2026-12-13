@@ -165,7 +165,12 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
         for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex, preCount = 0;
              groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; ++groupIdx) {
             int32_t currSplitValue = 0;
-            if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
+            uint32_t expert = groupIdx;
+            if (workspaceSplitConfig.compact) {
+                const uint64_t job = groupListGM.GetValue(groupIdx);
+                expert = static_cast<uint32_t>(job);
+                currSplitValue = job >> 32;
+            } else if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
                 currSplitValue = static_cast<int32_t>(groupListGM.GetValue(groupIdx));
             } else {
                 totalTmp += static_cast<int32_t>(groupListGM.GetValue(groupIdx));
@@ -191,7 +196,7 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig &
             while (curBlock < curCount) {
                 mnConfig.mIdx = (curBlock - preCount) / mnConfig.blockDimN;
                 mnConfig.nIdx = (curBlock - preCount) % mnConfig.blockDimN;
-                MMCompute(groupIdx, mnConfig, workspaceSplitConfig);
+                MMCompute(expert, mnConfig, workspaceSplitConfig);
                 curBlock += gmmSwigluQuantV2BaseParams->coreNum;
             }
             mnConfig.xBaseOffset += mnConfig.m * mnConfig.k;
