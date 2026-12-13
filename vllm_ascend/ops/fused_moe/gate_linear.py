@@ -21,8 +21,12 @@ import torch
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.linear import AscendReplicatedLinear
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.small_gemv import small_bf16_projection
 
 
 class AscendGateLinear(GateLinear):
@@ -31,7 +35,8 @@ class AscendGateLinear(GateLinear):
     Upstream tiers 1-3 are CUDA/ROCm cuteDSL kernels (unavailable on NPU);
     this override keeps tier 4 and the tier 5 fallback:
 
-    - Tier 4: bf16 x bf16 with fp32 accumulation via torch.mm's out_dtype
+    - Tier 4: Use vector cores for small ND projections. Larger ones
+      use bf16 x bf16 with fp32 accumulation via torch.mm's out_dtype
       epilogue (aclnnMm MatMulV3 on NPU, cf. the cuBLAS/hipBLASLt epilogue
       upstream dispatches to). Each bf16 x bf16 product has at most 16
       significant bits and is exact in the fp32 accumulator, so for
@@ -106,7 +111,10 @@ class AscendGateLinear(GateLinear):
             and self.out_dtype == torch.float32
             and self.bias is None
         ):
-            output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+            if HAS_TRITON and x.device.type == "npu" and not torch.compiler.is_compiling():
+                output = small_bf16_projection(x, self.weight, torch.float32)
+            else:
+                output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
             return output if not self.return_bias else (output, None)
         # Tier 5: cast x to the weight dtype, compute, cast the output to
         # out_dtype (upstream fallback semantics; out_dtype is always set

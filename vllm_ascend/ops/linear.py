@@ -43,6 +43,7 @@ from vllm.model_executor.layers.linear import (  # noqa
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
@@ -50,12 +51,17 @@ from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
 from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.small_gemv import small_bf16_projection
+
 
 def unquantized_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if HAS_TRITON and bias is None and x.ndim == 2 and x.dtype == weight.dtype == torch.bfloat16:
+        return small_bf16_projection(x, weight, torch.bfloat16)
     return torch.nn.functional.linear(x, weight, bias)
 
 
