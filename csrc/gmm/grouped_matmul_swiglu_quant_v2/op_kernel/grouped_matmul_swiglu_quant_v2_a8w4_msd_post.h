@@ -287,6 +287,7 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
             vecConfig.curGroupIdx = groupIdx;
             vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+            break;
         }
         curStartIdx -= tempM;
     }

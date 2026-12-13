@@ -46,7 +46,7 @@ private:
     GMMA8W4MidProcess<mmType> midProcess;
     // 后处理GMMA8W4PostProcess类
     GMMA8W4PostProcess postProcess;
-    GlobalTensor<int64_t> groupListGM;
+    GlobalTensor<uint64_t> groupListGM;
     __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig);
 
     __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
@@ -85,7 +85,12 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
     gmAddrParams.workSpaceOffset2 = gmmSwigluQuantV2BaseParams->workSpaceOffset1;
     gmAddrParams.workSpaceOffset3 =
         gmmSwigluQuantV2BaseParams->workSpaceOffset1 + gmmSwigluQuantV2BaseParams->workSpaceOffset2 / 2;
-    groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM);
+    groupListGM.SetGlobalBuffer((__gm__ uint64_t *)gmAddrParams.groupListGM);
+    // Both the scheduler and the post-processing pass read these counters.
+    constexpr uint32_t countersPerLine = 64 / sizeof(int64_t);
+    for (uint32_t i = 0; i < gmmSwigluQuantV2->groupListLen; i += countersPerLine) {
+        DataCachePreload(groupListGM[i], static_cast<int16_t>(0));
+    }
     InitWorkSpaceSplitConfig(workspaceSplitConfig);
 }
 
@@ -130,7 +135,6 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
     if ASCEND_IS_AIV {
         pipe->Reset();
     }
-    SyncAll<false>();
     // // 4.最后一次后处理
     postProcess.Process(workspaceSplitConfig, workspaceSplitConfig.loopCount - 1, pipe);
     if ASCEND_IS_AIV {
@@ -170,6 +174,12 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
         return;
     workspaceSplitConfig.leftMatrixStartIndex = workspaceSplitLoopIdx * gmmSwigluQuantV2BaseParams->mLimit;
     workspaceSplitConfig.rightMatrixExpertStartIndex = workspaceSplitConfig.rightMatrixExpertNextStartIndex;
+    // The final workspace slice consumes all remaining experts.
+    workspaceSplitConfig.isLastLoop = workspaceSplitLoopIdx == workspaceSplitConfig.loopCount - 1;
+    if (workspaceSplitConfig.isLastLoop) {
+        workspaceSplitConfig.rightMatrixExpertEndIndex = gmmSwigluQuantV2->groupListLen - 1;
+        return;
+    }
     workspaceSplitConfig.rightMatrixExpertEndIndex = workspaceSplitConfig.rightMatrixExpertStartIndex;
     // 计算右专家矩阵的终止索引(rightMatrixExpertEndIndex) 和下一次的起始索引(rightMatrixExpertNextStartIndex)
     int32_t curTaskNum = 0;
@@ -220,14 +230,6 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
             break;
         }
         workspaceSplitConfig.rightMatrixExpertEndIndex++;
-    }
-    workspaceSplitConfig.isLastLoop = workspaceSplitLoopIdx == workspaceSplitConfig.loopCount - 1 ? true : false;
-
-    if (workspaceSplitConfig.isLastLoop) {
-        workspaceSplitConfig.rightMatrixExpertEndIndex =
-            workspaceSplitConfig.rightMatrixExpertEndIndex >= gmmSwigluQuantV2->groupListLen ?
-                gmmSwigluQuantV2->groupListLen - 1 :
-                workspaceSplitConfig.rightMatrixExpertEndIndex;
     }
 }
 
