@@ -189,7 +189,10 @@ __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &v
     // 高阶API swiglu
     LocalTensor<float> _inMMLocal = mmOutQueue.DeQue<float>();
     float beta = 1.0f;
-    LocalTensor<float> workspaceLocal = reduceWorkspace.Get<float>();
+    // Merging the two INT4 partials frees the upper half of the MM buffer.
+    // Quant consumes the activation here, without another UB copy.
+    const uint64_t row = vecConfig.innerLoopNum + loopIdx;
+    auto activation = _inMMLocal[row * gmmSwigluQuantV2->tokenLen];
     LocalTensor<float> src0Local =
         _inMMLocal[loopIdx * gmmSwigluQuantV2->tokenLen + gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR];
     LocalTensor<float> src1Local = _inMMLocal[loopIdx * gmmSwigluQuantV2->tokenLen];
@@ -202,19 +205,15 @@ __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &v
         Mins(src1Local, src1Local, limited, gmmSwigluQuantV2->tokenLen / 2);
         PipeBarrier<PIPE_V>();
     }
-    SwiGLU<float, false>(workspaceLocal, src0Local, src1Local, beta, gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR);
+    SwiGLU<float, false>(activation, src0Local, src1Local, beta, gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR);
     PipeBarrier<PIPE_V>();
-    DataCopyParams repeatParams{
-        1, static_cast<uint16_t>((gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR) / ALIGN_8_ELE), 0, 0};
-    DataCopy(_inMMLocal[loopIdx * gmmSwigluQuantV2->tokenLen], workspaceLocal, repeatParams);
-
     mmOutQueue.EnQue(_inMMLocal);
 }
 
 __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig &vecConfig)
 {
     LocalTensor<float> _inMMLocal = mmOutQueue.DeQue<float>();
-    uint64_t preOffset = loopIdx * gmmSwigluQuantV2->tokenLen;
+    uint64_t preOffset = (vecConfig.innerLoopNum + loopIdx) * gmmSwigluQuantV2->tokenLen;
     uint64_t halfTokenLen = gmmSwigluQuantV2->tokenLen / BISECT;
     Abs(_inMMLocal[preOffset + gmmSwigluQuantV2->tokenLen / BISECT], _inMMLocal[preOffset], halfTokenLen);
     PipeBarrier<PIPE_V>();
@@ -239,7 +238,7 @@ __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
     Muls(_inMMLocal[preOffset], _inMMLocal[preOffset], quantScale, halfTokenLen);
     PipeBarrier<PIPE_V>();
     LocalTensor<int8_t> quantLocal = quantOutQueue.DeQue<int8_t>();
-    int32_t dstTempOffset = static_cast<int32_t>(preOffset / BISECT);
+    int32_t dstTempOffset = static_cast<int32_t>(loopIdx * halfTokenLen);
     int32_t srcTempOffset = static_cast<int32_t>(preOffset);
     int32_t tempCount = static_cast<int32_t>(halfTokenLen);
     LocalTensor<int8_t> castSpace = reduceWorkspace.Get<int8_t>(UB_BLOCK_UNIT_SIZE);
