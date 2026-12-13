@@ -187,6 +187,9 @@ class HardwareCapability(Enum):
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
+    # Prefer the combined residual/RMSNorm and separate low-rank projections
+    # over TextGatedResidual for Qwen4Exp.
+    QWEN4EXP_HC_SPLIT_PROJECTIONS = auto()
     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
@@ -442,6 +445,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                HardwareCapability.QWEN4EXP_HC_SPLIT_PROJECTIONS,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT

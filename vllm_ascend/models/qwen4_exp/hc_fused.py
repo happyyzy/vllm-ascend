@@ -11,6 +11,7 @@ import torch
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 
@@ -19,7 +20,10 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._textgr_enabled = bool(
+            getattr(self.config, "hc_per_branch_norm", True)
+            and not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_SPLIT_PROJECTIONS)
+        )
         self.register_buffer("_textgr_gamma", None, persistent=False)
         self.register_buffer("_textgr_down", None, persistent=False)
         self.register_buffer("_textgr_up", None, persistent=False)
