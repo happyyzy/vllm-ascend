@@ -660,6 +660,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, None)
 
         if self.return_with_event:
+            # Local routing has no exchange to overlap with the shared MLP.
+            # Keep its input and output fences, but let both projections run
+            # on the auxiliary stream without waiting for individual GMMs.
+            if self.moe_config.ep_size == 1 and self.moe_config.tp_size == 1:
+                return routed_out, RoutedMoEMilestones()
             return routed_out, RoutedMoEMilestones(
                 routed_dispatch_start=fused_experts_results.before_dispatch_evt,
                 shared_activation_overlap_start=fused_experts_results.shared_activation_overlap_start_evt,
