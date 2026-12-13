@@ -41,6 +41,10 @@ def reference_prepare(
     order = torch.argsort((~valid).to(torch.int32), dim=1, stable=True)
     sparse_idx = sparse_idx.gather(1, order)
     full_sparse_count = valid.sum(dim=1).to(torch.int32)
+    # Sort just the selected IDs, keeping holes and padding after the prefix.
+    for row in torch.where(full_sparse_count == full_blocks)[0]:
+        selected = sparse_idx[row, : full_sparse_count[row]]
+        selected.copy_(selected.sort().values)
 
     sparse_count = full_sparse_count
     sparse_idx = sparse_idx.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()
