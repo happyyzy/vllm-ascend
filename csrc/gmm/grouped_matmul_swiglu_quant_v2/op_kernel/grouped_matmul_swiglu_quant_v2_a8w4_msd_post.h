@@ -71,9 +71,9 @@ private:
     GlobalTensor<half> mmOutGM2;
     GlobalTensor<half> mmOutGM;
     TQue<QuePosition::VECIN, 1> weightAuxiliaryMatrixInQueue;
-    TQue<QuePosition::VECIN, 1> mmOutQueue;
-    TQue<QuePosition::VECOUT, 1> quantOutQueue;
-    TQue<QuePosition::VECOUT, 1> quantScaleOutQueue;
+    TBuf<TPosition::VECCALC> mmOutBuffer;
+    TBuf<TPosition::VECCALC> quantBuffer;
+    TBuf<TPosition::VECCALC> quantScaleBuffer;
     TBuf<TPosition::VECCALC> reduceWorkspace;
     uint32_t blockIdx = 0;
     int64_t aicCoreNum = 0;
@@ -113,34 +113,29 @@ __aicore__ inline void GMMA8W4PostProcess::customDataCopyIn(uint32_t outLoopIdx,
                                                             VecConfig &vecConfig,
                                                             WorkSpaceSplitConfig &workspaceSplitConfig)
 {
-    LocalTensor<half> _inMMLocal_0 = mmOutQueue.DeQue<half>();
-    const int64_t processNum = 2 * vecConfig.innerLoopNum * gmmSwigluQuantV2->tokenLen;
-    DataCopyExtParams copyParams_0{1, static_cast<uint32_t>(processNum * SIZE_OF_HALF_2), 0, 0, 0};
-    DataCopyPadExtParams<half> padParams_0{false, 0, 0, 0};
-    DataCopyPad(_inMMLocal_0[processNum], mmOutGM[vecConfig.curOffset * DOUBLE_ROW], copyParams_0, padParams_0);
-
-    mmOutQueue.EnQue(_inMMLocal_0);
-
-    LocalTensor<half> _inMMLocal_1 = mmOutQueue.DeQue<half>();
-    // 1. fp16 -> fp32
-    Cast(_inMMLocal_1.ReinterpretCast<float>(), _inMMLocal_1[processNum], RoundMode::CAST_NONE, processNum);
-
-    mmOutQueue.EnQue(_inMMLocal_1);
-    LocalTensor<float> _inMMLocal_2 = mmOutQueue.DeQue<float>();
-    int32_t eventIdSToV = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
-    // 2. high_4bit * 16 + low_4bit
-    for (uint32_t i = 0; i < vecConfig.innerLoopNum; i++) {
-        Muls(_inMMLocal_2[(DOUBLE_ROW * i) * gmmSwigluQuantV2->tokenLen],
-             _inMMLocal_2[(DOUBLE_ROW * i) * gmmSwigluQuantV2->tokenLen], DEFAULT_MUL_SCALE,
-             gmmSwigluQuantV2->tokenLen);
+    // Load the FP16 partials into the upper half, then expand in place.
+    auto input = mmOutBuffer.Get<half>();
+    auto partials = mmOutBuffer.Get<float>();
+    const uint32_t processNum = DOUBLE_ROW * vecConfig.innerLoopNum * gmmSwigluQuantV2->tokenLen;
+    DataCopyExtParams copy{1, static_cast<uint32_t>(processNum * sizeof(half)), 0, 0, 0};
+    DataCopyPadExtParams<half> pad{false, 0, 0, 0};
+    DataCopyPad(input[processNum], mmOutGM[vecConfig.curOffset * DOUBLE_ROW], copy, pad);
+    const auto event = GetTPipePtr()->FetchEventID(HardEvent::MTE2_V);
+    SetFlag<HardEvent::MTE2_V>(event);
+    WaitFlag<HardEvent::MTE2_V>(event);
+    Cast(partials, input[processNum], RoundMode::CAST_NONE, processNum);
+    PipeBarrier<PIPE_V>();
+    const auto columns = gmmSwigluQuantV2->tokenLen;
+    for (uint32_t i = 0; i < vecConfig.innerLoopNum; ++i) {
+        auto high = partials[DOUBLE_ROW * i * columns];
+        auto low = partials[(DOUBLE_ROW * i + 1) * columns];
+        Muls(high, high, DEFAULT_MUL_SCALE, columns);
         PipeBarrier<PIPE_V>();
-        Add(_inMMLocal_2[i * gmmSwigluQuantV2->tokenLen], _inMMLocal_2[(DOUBLE_ROW * i) * gmmSwigluQuantV2->tokenLen],
-            _inMMLocal_2[(DOUBLE_ROW * i + 1) * gmmSwigluQuantV2->tokenLen], gmmSwigluQuantV2->tokenLen);
+        Add(partials[i * columns], high, low, columns);
         PipeBarrier<PIPE_V>();
-        vecConfig.curIdx++;
+        ++vecConfig.curIdx;
     }
     vecConfig.curOffset = vecConfig.curIdx * gmmSwigluQuantV2->tokenLen;
-    mmOutQueue.EnQue(_inMMLocal_2);
 }
 
 __aicore__ inline void GMMA8W4PostProcess::VectorCompute(uint32_t loopIdx, VecConfig &vecConfig,
@@ -159,35 +154,29 @@ __aicore__ inline void GMMA8W4PostProcess::VectorCompute(uint32_t loopIdx, VecCo
 __aicore__ inline void GMMA8W4PostProcess::MergeAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig)
 {
     // perChanelScale * perTokenScale
-    LocalTensor<float> mmLocal = mmOutQueue.DeQue<float>();
+    LocalTensor<float> mmLocal = mmOutBuffer.Get<float>();
     LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
     Add(mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen],
         weightAuxiliaryMatrixLocal, gmmSwigluQuantV2->tokenLen);
     vecConfig.nextUpdateInterVal--;
-    mmOutQueue.EnQue(mmLocal);
     weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
 }
 
 __aicore__ inline void GMMA8W4PostProcess::MulPertokenScale(uint32_t loopIdx, VecConfig &vecConfig,
                                                             WorkSpaceSplitConfig &workspaceSplitConfig)
 {
-    LocalTensor<float> mmLocal = mmOutQueue.DeQue<float>();
-    int32_t eventIdSToV = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
-    float scale = perTokenScaleGM.GetValue(loopIdx + workspaceSplitConfig.leftMatrixStartIndex + vecConfig.startIdx);
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
-    Muls(mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], scale,
-         gmmSwigluQuantV2->tokenLen);
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
+    const auto offset = workspaceSplitConfig.leftMatrixStartIndex + vecConfig.startIdx + loopIdx;
+    const float scale = perTokenScaleGM.GetValue(offset);
+    auto row = mmOutBuffer.Get<float>()[loopIdx * gmmSwigluQuantV2->tokenLen];
+    PipeBarrier<PIPE_V>();
+    Muls(row, row, scale, gmmSwigluQuantV2->tokenLen);
+    PipeBarrier<PIPE_V>();
 }
 
 __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &vecConfig)
 {
     // 高阶API swiglu
-    LocalTensor<float> _inMMLocal = mmOutQueue.DeQue<float>();
+    LocalTensor<float> _inMMLocal = mmOutBuffer.Get<float>();
     float beta = 1.0f;
     // Merging the two INT4 partials frees the upper half of the MM buffer.
     // Quant consumes the activation here, without another UB copy.
@@ -207,12 +196,11 @@ __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &v
     }
     SwiGLU<float, false>(activation, src0Local, src1Local, beta, gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR);
     PipeBarrier<PIPE_V>();
-    mmOutQueue.EnQue(_inMMLocal);
 }
 
 __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig &vecConfig)
 {
-    LocalTensor<float> _inMMLocal = mmOutQueue.DeQue<float>();
+    LocalTensor<float> _inMMLocal = mmOutBuffer.Get<float>();
     uint64_t preOffset = (vecConfig.innerLoopNum + loopIdx) * gmmSwigluQuantV2->tokenLen;
     uint64_t halfTokenLen = gmmSwigluQuantV2->tokenLen / BISECT;
     Abs(_inMMLocal[preOffset + gmmSwigluQuantV2->tokenLen / BISECT], _inMMLocal[preOffset], halfTokenLen);
@@ -229,7 +217,7 @@ __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
     SetFlag<HardEvent::V_S>(eventIdVToS);
     WaitFlag<HardEvent::V_S>(eventIdVToS);
     float quantScale = reduceResLocal.GetValue(0) / QUANT_SCALE_INT8;
-    LocalTensor<float> quantScaleLocal = quantScaleOutQueue.DeQue<float>();
+    LocalTensor<float> quantScaleLocal = quantScaleBuffer.Get<float>();
     quantScaleLocal.SetValue(loopIdx, quantScale);
     quantScale = 1 / quantScale;
     int32_t eventIdSToV = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
@@ -237,14 +225,12 @@ __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
     WaitFlag<HardEvent::S_V>(eventIdSToV);
     Muls(_inMMLocal[preOffset], _inMMLocal[preOffset], quantScale, halfTokenLen);
     PipeBarrier<PIPE_V>();
-    LocalTensor<int8_t> quantLocal = quantOutQueue.DeQue<int8_t>();
+    LocalTensor<int8_t> quantLocal = quantBuffer.Get<int8_t>();
     int32_t dstTempOffset = static_cast<int32_t>(loopIdx * halfTokenLen);
     int32_t srcTempOffset = static_cast<int32_t>(preOffset);
     int32_t tempCount = static_cast<int32_t>(halfTokenLen);
     LocalTensor<int8_t> castSpace = reduceWorkspace.Get<int8_t>(UB_BLOCK_UNIT_SIZE);
     CastFp32ToInt8Template(quantLocal, _inMMLocal, castSpace, dstTempOffset, srcTempOffset, tempCount);
-    mmOutQueue.EnQue(_inMMLocal);
-    quantOutQueue.EnQue(quantLocal);
 }
 
 __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, VecConfig &vecConfig,
@@ -305,12 +291,12 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     // 第四步 申请空间
     // 2 * row * n * sizeof(float) + row * n / 2 * sizeof(int8) + alignUp<row, 8> * sizeof(float) + n * sizeof(float) +
     // n / 2 *sizeof(float) + 64 < 191 * 1024
-    pipe->InitBuffer(mmOutQueue, 1,
+    pipe->InitBuffer(mmOutBuffer,
                      2 * gmmSwigluQuantV2->maxProcessRowNum * gmmSwigluQuantV2->tokenLen * sizeof(float));
-    pipe->InitBuffer(quantOutQueue, 1,
+    pipe->InitBuffer(quantBuffer,
                      gmmSwigluQuantV2->maxProcessRowNum * gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR *
                          sizeof(int8_t));
-    pipe->InitBuffer(quantScaleOutQueue, 1,
+    pipe->InitBuffer(quantScaleBuffer,
                      AlignUp<int32_t>(gmmSwigluQuantV2->maxProcessRowNum, ALIGN_8_ELE) * sizeof(float));
     pipe->InitBuffer(weightAuxiliaryMatrixInQueue, 1, gmmSwigluQuantV2->tokenLen * sizeof(float));
     // two 32 byte buffer for reduceMax calculation in Quant.
@@ -366,25 +352,27 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
 __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspaceSplitConfig,
                                                    int64_t workspaceSplitLoopIdx, TPipe *pipe)
 {
+    if (workspaceSplitLoopIdx < 0 || workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount) {
+        return;
+    }
+    VecConfig vecConfig;
     if ASCEND_IS_AIV {
-        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount || workspaceSplitLoopIdx < 0) {
-            return;
-        }
-        VecConfig vecConfig;
         UpdateVecConfig(blockIdx, vecConfig, workspaceSplitConfig, workspaceSplitLoopIdx, pipe);
 
         if (blockIdx < vecConfig.usedCoreNum) {
             mmOutGM = (workspaceSplitLoopIdx % 2 == 0 ? mmOutGM1 : mmOutGM2);
-            LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.AllocTensor<float>();
-            LocalTensor<half> mmLocal = mmOutQueue.AllocTensor<half>();
-            LocalTensor<float> quantScaleLocal = quantScaleOutQueue.AllocTensor<float>();
-            LocalTensor<int8_t> quantLocal = quantOutQueue.AllocTensor<int8_t>();
-
-            mmOutQueue.EnQue(mmLocal);
-            quantScaleOutQueue.EnQue(quantScaleLocal);
-            quantOutQueue.EnQue(quantLocal);
-            weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
+            auto bias = weightAuxiliaryMatrixInQueue.AllocTensor<float>();
+            weightAuxiliaryMatrixInQueue.EnQue(bias);
             PreLoadAuxiliaryMatrix(vecConfig);
+        }
+    }
+    // The final slice has no next input. Prepare the row mapping and bias while
+    // Cube finishes the projection, and wait just before reading its result.
+    if (workspaceSplitLoopIdx == workspaceSplitConfig.loopCount - 1) {
+        SyncAll<false>();
+    }
+    if ASCEND_IS_AIV {
+        if (blockIdx < vecConfig.usedCoreNum) {
             for (uint32_t outLoopIdx = 0; outLoopIdx < vecConfig.outLoopNum; outLoopIdx++) {
                 vecConfig.innerLoopNum = outLoopIdx == (vecConfig.outLoopNum - 1) ? vecConfig.tailLoopNum :
                                                                                     gmmSwigluQuantV2->maxProcessRowNum;
@@ -405,15 +393,8 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
                 WaitFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 customDataCopyOut(vecConfig, workspaceSplitConfig);
             }
-            weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
-            mmLocal = mmOutQueue.DeQue<half>();
-            quantScaleLocal = quantScaleOutQueue.DeQue<float>();
-            quantLocal = quantOutQueue.DeQue<int8_t>();
-
-            weightAuxiliaryMatrixInQueue.FreeTensor(weightAuxiliaryMatrixLocal);
-            mmOutQueue.FreeTensor(mmLocal);
-            quantScaleOutQueue.FreeTensor(quantScaleLocal);
-            quantOutQueue.FreeTensor(quantLocal);
+            auto bias = weightAuxiliaryMatrixInQueue.DeQue<float>();
+            weightAuxiliaryMatrixInQueue.FreeTensor(bias);
         }
     }
 }
@@ -421,11 +402,11 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
 __aicore__ inline void GMMA8W4PostProcess::customDataCopyOut(VecConfig &vecConfig,
                                                              WorkSpaceSplitConfig &workspaceSplitConfig)
 {
-    LocalTensor<float> quantScaleLocal = quantScaleOutQueue.DeQue<float>();
+    LocalTensor<float> quantScaleLocal = quantScaleBuffer.Get<float>();
     DataCopyParams copyParams_0{1, (uint16_t)(vecConfig.innerLoopNum * sizeof(float)), 0, 0};
     DataCopyPad(quantScaleOutputGM[workspaceSplitConfig.leftMatrixStartIndex + vecConfig.startIdx], quantScaleLocal,
                 copyParams_0);
-    LocalTensor<int8_t> quantLocal = quantOutQueue.DeQue<int8_t>();
+    LocalTensor<int8_t> quantLocal = quantBuffer.Get<int8_t>();
     DataCopyParams copyParams_1{
         1, (uint16_t)(vecConfig.innerLoopNum * gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR * sizeof(int8_t)), 0,
         0};
@@ -435,8 +416,6 @@ __aicore__ inline void GMMA8W4PostProcess::customDataCopyOut(VecConfig &vecConfi
 
     vecConfig.startIdx += vecConfig.innerLoopNum;
     vecConfig.startOffset = vecConfig.startIdx * gmmSwigluQuantV2->tokenLen;
-    quantOutQueue.EnQue(quantLocal);
-    quantScaleOutQueue.EnQue(quantScaleLocal);
 }
 
 } // namespace GroupedMatmulDequantSwigluQuant

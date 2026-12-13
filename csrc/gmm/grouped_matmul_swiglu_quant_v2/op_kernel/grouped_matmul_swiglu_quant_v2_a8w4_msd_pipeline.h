@@ -190,7 +190,9 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
         if ASCEND_IS_AIV {
             pipe->Reset();
         }
-        SyncAll<false>();
+        if (!workspaceSplitConfig.isLastLoop) {
+            SyncAll<false>();
+        }
         // 3.前一次后处理 && 后一次MM 并行
     }
     // reset
