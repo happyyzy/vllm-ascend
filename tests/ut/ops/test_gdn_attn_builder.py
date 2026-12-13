@@ -1365,7 +1365,7 @@ def test_sequence_index_buffers_cover_spec_decode_when_cudagraph_disabled():
         num_heads=32,
         num_speculative_tokens=3,
     )
-    assert builder.spec_sequence_indices_cpu.numel() >= builder.vllm_config.scheduler_config.max_num_seqs
+    assert builder.sequence_indices.numel() >= builder.vllm_config.scheduler_config.max_num_seqs
 
     spec_indices, non_spec_indices = builder._copy_sequence_indices_to_device(
         torch.tensor([True], dtype=torch.bool),
