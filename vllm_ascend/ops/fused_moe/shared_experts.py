@@ -128,6 +128,7 @@ class AscendSharedExperts:
 
     # Optional adjacent projection, kept as a module so reloaded weights are used.
     prefetch_projection: torch.nn.Module | None = None
+    overlap_router_projection: bool = False
 
     def __init__(
         self,
@@ -1074,7 +1075,10 @@ class AscendSharedExperts:
         path = self._select_mlp_path()
         gate_up_input_scale = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            self._wait_for_milestone(router_output_ready, "router_output_ready")
+            # A local BF16 Gate-Up consumes the same immutable input as the
+            # router. Its stream already waited for shared_input_ready.
+            if not self.overlap_router_projection:
+                self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)

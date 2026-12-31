@@ -81,6 +81,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         executor_cls = type("Executor", (), {name: self.namespace[name] for name in names})
         self.executor = executor_cls()
         self.executor.prefetch_projection = None
+        self.executor.overlap_router_projection = False
         scheme = self.scheme_cls()
         scheme.dynamic_mx_quant_scale_alg = 0
         scheme.group_size = 32

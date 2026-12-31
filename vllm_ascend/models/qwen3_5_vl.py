@@ -431,6 +431,7 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
             return
 
         from vllm_ascend.device_allocator.weight_pages import pack_weight_pages
+        from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
         from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
         from vllm_ascend.ops.triton.small_gemv import pack_projection_weight
         from vllm_ascend.quantization.methods.w8a8 import AscendW8A8DynamicFusedMoEMethod
@@ -441,6 +442,11 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
                 if layer.weight.ndim == 2:
                     pack_projection_weight(layer)
                     weights.append(layer.weight)
+            elif isinstance(layer, AscendMoERunner) and layer.ascend_shared_experts is not None:
+                shared = layer.ascend_shared_experts
+                shared.overlap_router_projection = isinstance(
+                    shared.layer.gate_up_proj.quant_method, UnquantizedLinearMethod
+                )
             elif isinstance(layer, AscendRoutedExperts):
                 scheme = getattr(layer.quant_method, "quant_method", None)
                 if type(scheme) is AscendW8A8DynamicFusedMoEMethod:
