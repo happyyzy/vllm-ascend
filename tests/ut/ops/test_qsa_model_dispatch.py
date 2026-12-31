@@ -21,10 +21,11 @@ def _load_dispatch(class_name, methods, base, **dependencies):
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     ops_path = path.parents[2] / "ops/triton/qwen4_exp/qsa.py"
     ops_tree = ast.parse(ops_path.read_text(encoding="utf-8"))
+    predicates = {"can_fuse_qsa_compress_norm_store", "_supports_interleaved_mrope"}
     helpers = [
         n
-        for n in ops_tree.body
-        if (isinstance(n, ast.FunctionDef) and n.name == "can_fuse_qsa_compress_norm_store")
+        for n in ops_tree.body + tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name in predicates)
         or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets))
     ]
     module = ast.fix_missing_locations(

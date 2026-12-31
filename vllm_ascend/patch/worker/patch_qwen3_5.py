@@ -135,20 +135,21 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor, output: torch.Tensor = None):
         qkv, _ = self.qkv_proj(hidden_states)
         if _uses_multimodal_rope(self):
-            # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
-            if positions.ndim == 1:
-                positions = positions.unsqueeze(0).expand(3, -1)
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
-            if cos_sin.device != qkv.device:
-                cos_sin = cos_sin.to(qkv.device)
-            if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
+            # The BF16 kernel gathers one or three position axes directly
+            # and adds the Gemma unit offset to the raw weights in registers.
+            cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(qkv)
+            gather = qkv.dtype == torch.bfloat16
+            if not gather:
+                if positions.ndim == 1:
+                    positions = positions.unsqueeze(0).expand(3, -1)
+                cos_sin = cos_sin[positions]
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=gemma_scale(self.q_norm),
-                k_weight=gemma_scale(self.k_norm),
+                q_weight=self.q_norm.weight if gather else gemma_scale(self.q_norm),
+                k_weight=self.k_norm.weight if gather else gemma_scale(self.k_norm),
                 cos_sin=cos_sin,
+                positions=positions if gather else None,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_dim,
