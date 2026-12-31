@@ -435,7 +435,7 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
         from vllm_ascend.ops.triton.small_gemv import pack_projection_weight
         from vllm_ascend.quantization.methods.w8a8 import AscendW8A8DynamicFusedMoEMethod
 
-        weights = []
+        weights, experts = [], []
         for layer in model.model.layers.modules():
             if isinstance(layer, LinearBase) and isinstance(layer.quant_method, UnquantizedLinearMethod):
                 if layer.weight.ndim == 2:
@@ -444,12 +444,15 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
             elif isinstance(layer, AscendRoutedExperts):
                 scheme = getattr(layer.quant_method, "quant_method", None)
                 if type(scheme) is AscendW8A8DynamicFusedMoEMethod:
-                    weights.extend((layer.w13_weight, layer.w2_weight))
+                    experts.extend((layer.w13_weight, layer.w2_weight))
         if not model.config.tie_word_embeddings and isinstance(model.lm_head.quant_method, UnquantizedEmbeddingMethod):
             pack_projection_weight(model.lm_head)
             weights.append(model.lm_head.weight)
         if not model.model_config.enable_sleep_mode:
+            # Every row reads the dense projections, but only a subset of
+            # experts. Give dense matrices first access to available pages.
             pack_weight_pages(weights)
+            pack_weight_pages(experts)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
