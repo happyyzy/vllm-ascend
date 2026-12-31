@@ -388,6 +388,32 @@ def make_slab_view(
     return result
 
 
+class GDNCache(list[torch.Tensor]):
+    """Keep the two public Mamba views and use only their page padding for a local update."""
+
+    pending_update: torch.Tensor | None = None
+    update_block_size: int = 0
+
+    def reserve_update(self, slab: torch.Tensor, slot: int, region: SlabRegion, block_size: int) -> None:
+        state = self[1]
+        if state.ndim != 4 or state.dtype != torch.float32:
+            return
+        heads, values, keys = state.shape[1:]
+        # One pending rank-one update per pair of value heads.
+        elements = (heads // 2) * (8 + values + keys)
+        start = region.offset + region.page_size_bytes
+        if start + elements * state.element_size() <= region.block_stride:
+            self.update_block_size = block_size
+            self.pending_update = make_slab_view(
+                slab,
+                dtype=state.dtype,
+                num_blocks=state.size(0),
+                item_shape=(elements,),
+                storage_offset=slot + start,
+                block_stride=region.block_stride,
+            )
+
+
 def make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Ascend-friendly Qwen PLE short convolution."""
+"""Qwen PLE n-gram indexing and short convolution for Ascend."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -9,6 +9,88 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 PLE_BLOCK_C = 512
 PLE_NUM_WARPS = 8
+
+
+@triton.jit(do_not_specialize=["requests", "steps"])
+def _ple_hash_kernel(
+    tokens,
+    starts,
+    context,
+    multipliers,
+    sizes,
+    offsets,
+    output,
+    eos,
+    requests,
+    steps,
+    DEPTH: tl.constexpr,
+    HEADS: tl.constexpr,
+):
+    # Assign a single (token, head) pair to the scalar pipe. All heads
+    # use the same flattened request boundaries, even in a mixed batch.
+    idx = tl.program_id(0)
+    token = idx // (DEPTH * HEADS)
+    head = idx % (DEPTH * HEADS)
+    lo, hi = 0, requests
+    for _ in range(steps):
+        mid = (lo + hi + 1) // 2
+        before = tl.load(starts + mid) <= token
+        lo = tl.where(before, mid, lo)
+        hi = tl.where(before, hi, mid - 1)
+    row = tl.minimum(lo, requests - 1)
+    pos = token - tl.load(starts + row)
+
+    mixed = tl.load(tokens + token).to(tl.int64) * tl.load(multipliers)
+    crossed = tl.full((), False, tl.int1)
+    for shift in tl.static_range(1, DEPTH + 1):
+        if pos >= shift:
+            prev = tl.load(tokens + token - shift).to(tl.int64)
+        else:
+            prev = tl.load(context + row * DEPTH + DEPTH + pos - shift).to(tl.int64)
+        prev = tl.where(crossed, eos, prev)
+        crossed = crossed | (prev == eos)
+        term = prev * tl.load(multipliers + shift)
+        mixed = mixed ^ tl.where(head >= (shift - 1) * HEADS, term, 0)
+
+    # Match torch.remainder after signed int64 overflow.
+    size = tl.load(sizes + head)
+    remainder = mixed % size
+    tl.store(output + idx, tl.where(remainder < 0, remainder + size, remainder) + tl.load(offsets + head))
+
+
+def ple_ngram_ids(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_multipliers: torch.Tensor,
+    ngram_heads_vocab_sizes: torch.Tensor,
+    ngram_heads_offsets: torch.Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+    output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    depth = ngram_context.size(1)
+    heads = depth * heads_per_ngram
+    requests = query_start_loc.numel() - 1
+    if output is None:
+        output = input_ids.new_empty((input_ids.numel(), heads), dtype=torch.int64)
+    if input_ids.numel():
+        _ple_hash_kernel[(input_ids.numel() * heads,)](
+            input_ids.reshape(-1),
+            query_start_loc,
+            ngram_context,
+            layer_multipliers,
+            ngram_heads_vocab_sizes,
+            ngram_heads_offsets,
+            output,
+            eos_token_id,
+            requests,
+            requests.bit_length(),
+            depth,
+            heads_per_ngram,
+            num_warps=1,
+        )
+    return output
 
 
 @triton.jit
@@ -179,51 +261,21 @@ def _ple_conv_decode_kernel(
     read_state = state_ok & has_init
     base_state = state_ptr + sid_safe * state_bs
 
+    # A decode program owns its whole history for these channels.
+    # Use each row for its tap before sliding it to the preceding slot.
     acc = tl.zeros([BLOCK_C], tl.float32)
-    for k in tl.static_range(0, KERNEL_SIZE):
-        h = DILATION * k
-        if h < STATE_LEN:
-            tap = tl.load(
-                base_state + h * state_ws + c_offs * state_cs,
-                mask=c_mask & read_state,
-                other=0.0,
-            ).to(tl.float32)
+    for i in tl.static_range((KERNEL_SIZE - 1) * DILATION + 1):
+        if i < STATE_LEN:
+            tap = tl.load(base_state + i * state_ws + c_offs * state_cs, mask=c_mask & read_state, other=0.0)
         else:
-            tap = tl.load(
-                x_ptr + output_t * C + c_offs,
-                mask=c_mask & state_ok,
-                other=0.0,
-            ).to(tl.float32)
-        weight = tl.load(
-            w_ptr + k * C + c_offs,
-            mask=c_mask,
-            other=0.0,
-        ).to(tl.float32)
-        acc += weight * tap
+            tap = tl.load(x_ptr + output_t * C + c_offs, mask=c_mask & state_ok, other=0.0)
+        if i % DILATION == 0:
+            weight = tl.load(w_ptr + (i // DILATION) * C + c_offs, mask=c_mask, other=0.0)
+            acc += weight.to(tl.float32) * tap.to(tl.float32)
+        if i > 0:
+            tl.store(base_state + (i - 1) * state_ws + c_offs * state_cs, tap, mask=c_mask & state_ok)
 
     _store_ple_conv_output(acc, residual_ptr, outer_residual_ptr, output_t, c_offs, c_mask, state_ok, C, FUSE_RESIDUAL)
-
-    # Decode has one program per request and channel block, so state writeback
-    # can share the convolution launch.
-    decode_input = tl.load(
-        x_ptr + output_t * C + c_offs,
-        mask=c_mask & state_ok,
-        other=0.0,
-    )
-    for i in tl.static_range(0, STATE_LEN):
-        if i < STATE_LEN - 1:
-            next_state = tl.load(
-                base_state + (i + 1) * state_ws + c_offs * state_cs,
-                mask=c_mask & state_ok & has_init,
-                other=0.0,
-            )
-        else:
-            next_state = decode_input
-        tl.store(
-            base_state + i * state_ws + c_offs * state_cs,
-            next_state,
-            mask=c_mask & state_ok,
-        )
 
 
 # Write back separately so every token reads the old state.
@@ -655,7 +707,9 @@ def ple_conv_decode(
         )
     state_bs, state_ws, state_cs = conv_state.stride()
     weights_by_tap = conv_weights.transpose(0, 1).contiguous()
-    _ple_conv_decode_kernel[(T, triton.cdiv(C, PLE_BLOCK_C))](
+    # A single live tap leaves room for a wider channel block on decode.
+    block_c = min(triton.next_power_of_2(C), 2048)
+    _ple_conv_decode_kernel[(T, triton.cdiv(C, block_c))](
         inputs,
         conv_state,
         weights_by_tap,
@@ -670,7 +724,7 @@ def ple_conv_decode(
         state_ws,
         state_cs,
         C=C,
-        BLOCK_C=PLE_BLOCK_C,
+        BLOCK_C=block_c,
         STATE_LEN=state_len,
         DILATION=dilation,
         KERNEL_SIZE=kernel_size,

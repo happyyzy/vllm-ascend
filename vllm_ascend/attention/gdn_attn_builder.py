@@ -456,35 +456,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             (sequence_index_capacity,), dtype=torch.bool, device=device
         )
 
-        self.spec_sequence_masks_cpu: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
-            dtype=torch.bool,
-            device="cpu",
-            pin_memory=device.type != "cpu",
-        )
-
-        self.spec_sequence_indices_cpu: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
-            dtype=torch.int64,
-            device="cpu",
-            pin_memory=device.type != "cpu",
-        )
-        self.non_spec_sequence_indices_cpu: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
-            dtype=torch.int64,
-            device="cpu",
-            pin_memory=device.type != "cpu",
-        )
-        self.spec_sequence_indices: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
-            dtype=torch.int64,
-            device=device,
-        )
-        self.non_spec_sequence_indices: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
-            dtype=torch.int64,
-            device=device,
-        )
+        self.sequence_indices = torch.empty(sequence_index_capacity, dtype=torch.int64, device=device)
         self.spec_actual_seq_lengths: torch.Tensor | None = None
         self.non_spec_actual_seq_lengths: torch.Tensor | None = None
         if self._USE_COMMON_KERNEL_METADATA:
@@ -521,23 +493,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_spec_decodes: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_reqs = spec_sequence_masks_cpu.numel()
-        num_non_spec_decodes = num_reqs - num_spec_decodes
-
-        spec_indices_cpu = self.spec_sequence_indices_cpu[:num_spec_decodes]
-        spec_indices_cpu.copy_(
-            torch.nonzero(spec_sequence_masks_cpu, as_tuple=True)[0],
-        )
-        spec_indices = self.spec_sequence_indices[:num_spec_decodes]
-        spec_indices.copy_(spec_indices_cpu, non_blocking=True)
-
-        non_spec_indices_cpu = self.non_spec_sequence_indices_cpu[:num_non_spec_decodes]
-        non_spec_indices_cpu.copy_(
-            torch.nonzero(~spec_sequence_masks_cpu, as_tuple=True)[0],
-        )
-        non_spec_indices = self.non_spec_sequence_indices[:num_non_spec_decodes]
-        non_spec_indices.copy_(non_spec_indices_cpu, non_blocking=True)
-
-        return spec_indices, non_spec_indices
+        # The next batch can be built while the previous H2D is in flight.
+        # Let the pinned allocator track the lifetime of each partition.
+        indices = self.sequence_indices[:num_reqs]
+        rows = torch.empty(num_reqs, dtype=torch.int64, device="cpu", pin_memory=indices.device.type != "cpu")
+        torch.nonzero(spec_sequence_masks_cpu, out=rows[:num_spec_decodes, None])
+        torch.nonzero(~spec_sequence_masks_cpu, out=rows[num_spec_decodes:, None])
+        indices.copy_(rows, non_blocking=True)
+        return indices[:num_spec_decodes], indices[num_spec_decodes:]
 
     def _reset_spec_decode_graph_inputs(self, graph_batch_size: int) -> None:
         """Make a captured speculative branch a no-op for this replay."""
@@ -986,8 +949,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decodes = 0
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
-            spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
             # Zero-draft decode rows still need the previous accepted state.
+            spec_sequence_masks_cpu = torch.empty(
+                num_reqs, dtype=torch.bool, device="cpu", pin_memory=self.spec_sequence_masks.device.type != "cpu"
+            )
             torch.ge(num_decode_draft_tokens_cpu, 0, out=spec_sequence_masks_cpu)
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
@@ -1012,6 +977,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decode_tokens,
             non_spec_query_start_loc_cpu,
         ) = batch
+        # MRV2 normally puts verification rows first. Record this once on
+        # the host before converting the per-request mask to device indices.
+        spec_prefix = 0
+        if num_prefills and num_spec_decodes and all(spec_sequence_masks_cpu[:num_spec_decodes].tolist()):
+            spec_prefix = num_spec_decode_tokens
         if runtime_batch and num_actual_reqs > 0 and not (self._ascend_gdn_checkpoints and num_prefills):
             fused = self._build_fused_metadata(
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
@@ -1020,6 +990,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # This path returns before the request-level fields below are
                 # attached, but ``update_block_table`` still needs them when a
                 # later cache group reuses this metadata.
+                fused.gdn_spec_prefix = spec_prefix
                 fused.gdn_num_reqs = m.num_reqs
                 fused.gdn_seq_lens = m.seq_lens
                 # Pure speculative rows already form a prefix. Only a mixed
@@ -1287,6 +1258,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
+        attn_metadata.gdn_spec_prefix = spec_prefix
         attn_metadata.gdn_num_reqs = m.num_reqs
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
@@ -1597,7 +1569,6 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._spec_conv_indices: torch.Tensor | None = None
         self._non_spec_conv_indices: torch.Tensor | None = None
         self._conv_output_buffer: torch.Tensor | None = None
-        self._fused_layout_cpu: torch.Tensor | None = None
         self._fused_layout: torch.Tensor | None = None
 
     def _ensure_conv_output_buffer(self) -> None:
@@ -1710,16 +1681,12 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if mixed_spec:
             # One compact transfer replaces the mask and two sequence-index copies.
             # The kernel uses this stable CPU partition for both requests and tokens.
-            if self._fused_layout_cpu is None:
-                self._fused_layout_cpu = torch.empty(
-                    (self.spec_sequence_masks.numel(), 2),
-                    dtype=torch.int32,
-                    device="cpu",
-                    pin_memory=m.seq_lens.device.type != "cpu",
-                )
-                self._fused_layout = torch.empty_like(self._fused_layout_cpu, device=m.seq_lens.device)
-            assert self._fused_layout is not None and spec_sequence_masks_cpu is not None
-            plan = self._fused_layout_cpu[: m.num_reqs]
+            plan = torch.empty(
+                (m.num_reqs, 2), dtype=torch.int32, device="cpu", pin_memory=m.seq_lens.device.type != "cpu"
+            )
+            if self._fused_layout is None:
+                self._fused_layout = m.seq_lens.new_empty((self.spec_sequence_masks.numel(), 2), dtype=torch.int32)
+            assert spec_sequence_masks_cpu is not None
             mask = spec_sequence_masks_cpu
             assert non_spec_query_cpu is not None
             query_lens_cpu = torch.diff(m.query_start_loc_cpu)

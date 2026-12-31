@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.triton_utils import HAS_TRITON, triton
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_ascend.models.qwen4_exp.input_adapter import (
@@ -96,6 +97,24 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
+        if input_batch.pcp is None and input_batch.num_reqs and HAS_TRITON and self.ngram_context.device.type == "npu":
+            from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+
+            # PLE consumes history in chronological order and pads on the left with EOS.
+            tokens = req_states.all_token_ids.gpu
+            _gather_lookback_kernel[(self.ngram_context.shape[0],)](
+                self.ngram_context,
+                input_batch.idx_mapping,
+                req_states.num_computed_tokens.gpu,
+                tokens,
+                tokens.stride(0),
+                input_batch.num_reqs,
+                DEPTH=self.ngram_context_len,
+                BLOCK_DEPTH=triton.next_power_of_2(self.ngram_context_len),
+                OLDEST_FIRST=True,
+                PAD_VALUE=self.ngram_eos_token_id,
+            )
+            return self.ngram_context
         if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
             return super()._prepare_ngram_context(input_batch, req_states)
         num_reqs = input_batch.num_reqs

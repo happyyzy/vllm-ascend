@@ -102,6 +102,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_COMPRESSED,
     QSA_MAIN,
     QSA_RAW,
+    GDNCache,
     build_qwen4_kv_cache_layout,
     make_qsa_kernel_page_cache,
     make_slab_view,
@@ -1739,7 +1740,7 @@ def _reshape_kv_cache_v2(
                             f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                             f"role={owner.role}, shapes={kv_cache_spec.shapes}."
                         )
-                    kv_caches[layer_name] = [
+                    cache = GDNCache(
                         make_slab_view(
                             raw_slab,
                             dtype=dtype,
@@ -1754,7 +1755,20 @@ def _reshape_kv_cache_v2(
                             region_names,
                             strict=True,
                         )
-                    ]
+                    )
+                    # Only full pages of a local, non-speculative align cache
+                    # are reused. Partial states stay private to their request.
+                    if (
+                        kv_cache_spec.mamba_cache_mode == "align"
+                        and kv_cache_spec.block_size > 1
+                        and not kv_cache_spec.num_speculative_blocks
+                        and vllm_config.speculative_config is None
+                        and vllm_config.kv_transfer_config is None
+                    ):
+                        cache.reserve_update(
+                            raw_slab, slot_offset, qwen4_cache_layout.region("r2"), kv_cache_spec.block_size
+                        )
+                    kv_caches[layer_name] = cache
                     continue
                 if owner.role != HIDDEN:
                     raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")

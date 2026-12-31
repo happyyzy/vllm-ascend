@@ -111,6 +111,10 @@ def _prepare_decode_weights(model: torch.nn.Module) -> None:
     prefetch = get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_GDN_WEIGHT_PREFETCH)
     for i, layer in enumerate(layers):
         pack_projection_weight(layer.mlp.gate)
+        if layer.ple is not None:
+            # Preserve Conv1d's shape with contiguous channels in each tap.
+            weight = layer.ple.conv1d.weight
+            weight.data = weight.data.transpose(0, 2).contiguous().transpose(0, 2)
         if layer.layer_type == "linear_attention":
             pack_projection_weight(layer.linear_attn.out_proj)
             if i and prefetch:
