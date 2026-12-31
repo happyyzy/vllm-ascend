@@ -103,10 +103,12 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_MAIN,
     QSA_RAW,
     GDNCache,
+    SlabRegion,
     build_qwen4_kv_cache_layout,
     make_qsa_kernel_page_cache,
     make_slab_view,
 )
+from vllm_ascend.platform import uses_qwen_gdn_input_replay
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1924,6 +1926,25 @@ def _reshape_kv_cache_v2(
                 mamba_cache = _reshape_mamba_kv_cache(raw_cache, kv_cache_spec)
                 if mamba_cache[0].shape[0] < kv_cache_config.num_blocks:
                     raise ValueError(f"Mamba cache for {layer_name} has fewer blocks than KVCacheManager.")
+                if (
+                    kv_cache_spec.mamba_cache_mode == "align"
+                    and kv_cache_spec.block_size > 1
+                    and not kv_cache_spec.num_speculative_blocks
+                    and uses_qwen_gdn_input_replay(vllm_config)
+                    and len(mamba_cache) == 2
+                ):
+                    # The ordinary hybrid layout keeps convolution and recurrence
+                    # adjacent. Only the unused tail of each physical page is free.
+                    conv, state = mamba_cache
+                    region = SlabRegion(
+                        "state",
+                        offset=conv[0].nbytes,
+                        page_size_bytes=state[0].nbytes,
+                        num_blocks=state.size(0),
+                        block_stride_bytes=state.stride(0) * state.element_size(),
+                    )
+                    mamba_cache = GDNCache(mamba_cache)
+                    mamba_cache.reserve_update(raw_cache, 0, region, kv_cache_spec.block_size)
                 kv_caches[layer_name] = mamba_cache
                 logger.debug(
                     "[non-contiguous-kv-cache][mrv2] mamba layer=%s "
