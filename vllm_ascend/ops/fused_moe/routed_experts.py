@@ -23,6 +23,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
@@ -49,6 +50,62 @@ from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTo
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, _should_trans_nz, maybe_trans_nz
+
+# The A2 kernel sorts a power-of-two vector of route IDs in one UB.
+_ROUTE_CAPACITY = 4096
+_ROUTE_TOP_K = 8
+
+
+def supports_local_decode(layer: RoutedExperts, *, int4: bool) -> bool:
+    """Match a local ModelSlim layer to the native NZ expert layout once at load time."""
+    op = "w4a8_routed_decode" if int4 else "w8a8_routed_decode"
+    if layer.w13_weight.device.type != "npu" or not hasattr(torch.ops._C_ascend, op):
+        return False
+    config = get_current_vllm_config()
+    # The INT4 loader packs eight values into a single int32.
+    lanes = 8 if int4 else 1
+    return (
+        config.parallel_config.world_size == 1
+        and config.lora_config is None
+        and not config.parallel_config.enable_eplb
+        and not layer.apply_router_weight_on_input
+        and layer.activation == MoEActivation.SILU
+        and not layer.moe_config.swiglu_limit
+        and layer.w13_weight.shape[0] <= 256
+        and layer.w13_weight.shape[1:] == (2048, 1024 // lanes)
+        and layer.w2_weight.shape[1:] == (512, 2048 // lanes)
+        and (int4 or layer.w2_weight_scale.dtype == torch.bfloat16)
+    )
+
+
+def local_routed_decode(layer, x, weights, ids) -> FusedExpertsResult | None:
+    """Dispatch only local BF16 inputs with a complete top-k row per token."""
+    if not (
+        isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl)
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and 0 < x.size(0) <= _ROUTE_CAPACITY // _ROUTE_TOP_K
+        and ids.size(1) == _ROUTE_TOP_K
+    ):
+        return None
+    overlap = layer.return_with_event and get_ascend_config().multistream_overlap_shared_expert
+    inputs = x.contiguous(), ids.int().contiguous(), weights.float().contiguous()
+    if layer.w13_weight.dtype == torch.int8:
+        out = torch.ops._C_ascend.w8a8_routed_decode(
+            *inputs, layer.w13_weight, layer.w13_weight_scale_fp32, layer.w2_weight, layer.w2_weight_scale, overlap
+        )
+    else:
+        out = torch.ops._C_ascend.w4a8_routed_decode(
+            *inputs,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w13_scale_bias,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            layer.w2_scale_bias,
+            overlap,
+        )
+    return FusedExpertsResult(routed_out=out)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):

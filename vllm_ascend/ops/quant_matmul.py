@@ -9,7 +9,8 @@ def quant_matmul(x, weight, scale, *, pertoken_scale, bias, output_dtype, shared
     # Shape, layout and UB limits are decided by the operator at execution
     # time, including dynamic prefill rows in a compiled graph.
     if (
-        bias is None
+        x.device.type == "npu"
+        and bias is None
         and x.ndim == weight.ndim == 2
         and x.dtype == weight.dtype == torch.int8
         and output_dtype == (torch.int32 if pertoken_scale is None else torch.bfloat16)

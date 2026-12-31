@@ -34,7 +34,11 @@ from vllm_ascend.ops.fused_moe.moe_utils import (
     _prepare_dequant_swiglu_weight_scale,
     cumsum_group_list,
 )
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendRoutedExperts,  # noqa: F401
+    local_routed_decode,
+    supports_local_decode,
+)
 from vllm_ascend.ops.quant_matmul import quant_matmul
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, dispose_tensor, maybe_trans_nz
 
@@ -157,6 +161,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
     def __init__(self):
         vllm_config = get_current_vllm_config()
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        self.local_routed_decode = False
         self.in_dtype = vllm_config.model_config.dtype
         try:
             device_group = get_mc2_group().device_group
@@ -212,6 +217,11 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         activation = getattr(layer, "activation", "silu")
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        if self.local_routed_decode:
+            result = local_routed_decode(layer, x, topk_weights, topk_ids)
+            if result is not None:
+                return result
+
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -335,6 +345,8 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             activation = getattr(activation, "value", activation)
             if activation != "swigluoai_uninterleave":
                 del layer.w13_weight_scale_fp32
+        else:
+            self.local_routed_decode = self.quant_type == QuantType.W8A8 and supports_local_decode(layer, int4=False)
 
     def _get_mlp_weights(self, layer: torch.nn.Module) -> tuple:
         """Return (w1, w1_scale, w2, w2_scale) in the standard MLP layout."""

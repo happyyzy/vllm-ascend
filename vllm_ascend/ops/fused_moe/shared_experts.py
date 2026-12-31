@@ -770,6 +770,7 @@ class AscendSharedExperts:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
             if (
                 HAS_TRITON
+                and shared_out.device.type == "npu"
                 and shared_out.ndim == 2
                 and shared_out.is_contiguous()
                 and shared_out.size(1) <= 4096

@@ -92,7 +92,7 @@ __aicore__ inline void cast_int8(FU data, FU scratch, HU temp, IU out, int repea
   vb();
 }
 
-template <int K, bool Input, bool Split = true>
+template <int K, bool Input, bool Split = true, bool Broadcast = Split>
 __aicore__ inline void pack_row(FU data, __gm__ int8_t* output, __gm__ float* scales) {
   auto buf = pack_scratch();
   FU mag = buf->magnitude, m = buf->partial, r = buf->peak;
@@ -108,7 +108,7 @@ __aicore__ inline void pack_row(FU data, __gm__ int8_t* output, __gm__ float* sc
   vector_dup(r, q, 1, 1, 1, 8, 0);
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-  if constexpr (Split)
+  if constexpr (Broadcast)
     copy_ubuf_to_gm(scales, r, 0, 1, 1, 0, 0);
   else
     copy_ubuf_to_gm_align_b32(scales, r, 0, 1, sizeof(float), 0, 0, 0, 0);
