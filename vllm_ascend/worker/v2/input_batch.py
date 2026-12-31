@@ -50,6 +50,11 @@ class AscendInputBuffers(InputBuffers):
             device=device,
         )
 
+        # Without drafts each request contributes one logit at local
+        # position zero. These two prefix views are read-only during a step.
+        self.single_logit_offsets = torch.arange(max_num_reqs + 1, dtype=torch.int32, device=device)
+        self.single_logit_positions = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+
         # Create seq_lens_cpu and seq_lens_np.
         # npu's attention backend still needs seq_lens on CPU side.
         self.seq_lens_cpu: torch.Tensor = torch.zeros(

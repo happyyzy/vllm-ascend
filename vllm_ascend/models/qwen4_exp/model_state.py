@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.worker.v2.decode_inputs import DecodeInputGraphs
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -57,7 +58,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        self._full_graph = False
         self._skip_spec_cpu_length_sync = False
+        self.input_graphs: DecodeInputGraphs | None = None
+        self._replayed_inputs: dict[str, Any] | None = None
         parallel = vllm_config.parallel_config
         spec = vllm_config.speculative_config
         self._local_inputs = (
@@ -65,6 +69,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and vllm_config.kv_transfer_config is None
             and (spec is None or spec.method == "mtp")
         )
+        self._fixed_acceptance = self._local_inputs and not vllm_config.num_speculative_tokens
+        self.input_graph_query_len = vllm_config.num_speculative_tokens + 1 if self._local_inputs else 0
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -74,7 +80,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             self.ple_query_start_loc = self.ple_query_start_loc.new_zeros(capacity + 1)
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
+        if self._replayed_inputs is not None:
+            return self._replayed_inputs
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        if self._full_graph:
+            return model_inputs
         # Qwen4Exp's RoPE state expands text positions to the three MRoPE axes.
         # Prepare the same tensor passed to model.forward; using the raw 1-D
         # scheduler positions makes the prepared shape miss and silently falls
@@ -91,10 +101,19 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return model_inputs
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs) -> dict[str, Any]:
-        metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(
-            metadata, full_graph=cudagraph_mode == CUDAGraphMode.FULL, kv_lengths=self._prefill_lengths(input_batch)
-        )
+        self._full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        self._replayed_inputs = None
+        if self.input_graphs is None:
+            metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        else:
+            metadata, self._replayed_inputs = self.input_graphs.prepare(
+                input_batch, cudagraph_mode, super().prepare_attn, super().prepare_inputs, *args, **kwargs
+            )
+            self.attn_metadata = metadata
+        if not self._full_graph:
+            self.qsa_prepared_input_adapter.prepare_attention_metadata(
+                metadata, full_graph=False, kv_lengths=self._prefill_lengths(input_batch)
+            )
         return metadata
 
     def _prefill_lengths(self, batch) -> list[int] | None:
@@ -108,6 +127,27 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if self._skip_spec_cpu_length_sync and lengths.sum() != batch.num_tokens:
             return None
         return lengths.tolist()
+
+    def prepare_full_graph_inputs(self, metadata: dict[str, Any], inputs: dict[str, Any]) -> None:
+        positions = inputs["positions"]
+        self.qsa_prepared_input_adapter.prepare_positions(positions, positions.shape[-1])
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=True)
+
+    def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
+        # With exact local lengths we can prove the running Mamba page did
+        # not change. Its previous last token and the current suffix must
+        # both fit after the start of the same page.
+        if self._fixed_acceptance and self._align_mode and not input_batch.is_dummy:
+            last = input_batch.seq_lens_np[: input_batch.num_reqs] - 1
+            if (last % self.cache_config.mamba_block_size >= input_batch.num_scheduled_tokens).all():
+                return
+        super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
+
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        # Without drafts the acceptance count stays at its initial value
+        # of one, including for prompt chunks that sample no token.
+        if not self._fixed_acceptance:
+            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def _uses_global_mamba_pcp(self) -> bool:
         return True

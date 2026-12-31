@@ -48,6 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.worker.v2.decode_inputs import DecodeInputGraphs
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -123,6 +124,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        state = self.model_runner.model_state
+        if getattr(state, "input_graphs", None) is not None:
+            state.input_graphs = None
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
@@ -159,6 +166,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 metadata.finish_replay()
 
     def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
+        # Backends whose arguments are persistent device buffers need no
+        # update stream fence or Python forward context after replay.
+        if getattr(attn_backend, "static_graph_params", False):
+            return super().run_fullgraph(desc)
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
 
@@ -219,8 +230,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         pcp_manager: Any = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
+        query_len = getattr(model_state, "input_graph_query_len", 0)
+        if query_len:
+            model_state.input_graphs = DecodeInputGraphs(query_len, self.model_runner.req_states)
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        model = ModelWithContext(
+            model,
+            device_metadata=metadata,
+            prepare_graph_inputs=getattr(model_state, "prepare_full_graph_inputs", None),
+        )
         try:
             with communicator_switch():
                 return super().capture(
@@ -247,12 +265,20 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        prepare_graph_inputs=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.prepare_graph_inputs = prepare_graph_inputs
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -270,6 +296,8 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if _EXTRA_CTX.capturing and self.prepare_graph_inputs is not None:
+                self.prepare_graph_inputs(forward_context.attn_metadata, kwargs)
             return self.original_model(*args, **kwargs)
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.

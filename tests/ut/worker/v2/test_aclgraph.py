@@ -11,6 +11,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.worker.v2.decode_inputs import DecodeInputGraphs
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -550,3 +551,26 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+def test_decode_input_graph_reorders_requests_and_excludes_prefill(monkeypatch):
+    graph = MagicMock()
+    monkeypatch.setattr(torch.npu, "NPUGraph", lambda: graph)
+    monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: object())
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.npu, "graph", lambda *args, **kwargs: nullcontext())
+    replay = DecodeInputGraphs(1, object())
+    slots = torch.tensor([4, 7])
+    batch = SimpleNamespace(
+        num_reqs=2, num_tokens=2, num_tokens_after_padding=2, idx_mapping=slots, is_dummy=True, has_prefill=False
+    )
+    metadata = MagicMock(side_effect=[{}, {"slots": slots}, {}])
+    prepare = MagicMock(return_value={"positions": slots})
+    replay.prepare(batch, CUDAGraphMode.NONE, metadata, prepare, for_capture=True)
+    batch.idx_mapping = slots.flip(0)
+    batch.is_dummy = False
+    captured, inputs = replay.prepare(batch, CUDAGraphMode.FULL, metadata, prepare)
+    assert captured["slots"].tolist() == inputs["positions"].tolist() == [7, 4]
+    batch.has_prefill = True
+    assert replay.prepare(batch, CUDAGraphMode.FULL, metadata, prepare) == ({}, None)
+    graph.replay.assert_called_once()
