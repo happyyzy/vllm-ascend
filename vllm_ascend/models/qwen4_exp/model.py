@@ -27,6 +27,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -107,10 +108,15 @@ def _prepare_decode_weights(model: torch.nn.Module) -> None:
             down = module.input_mix_weight_down_block_inject if module.use_combine else module.input_mix_weight_down
             pack_projection_weight(down)
     layers = backbone.layers[backbone.start_layer : backbone.end_layer]
-    for layer in layers:
+    prefetch = get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_GDN_WEIGHT_PREFETCH)
+    for i, layer in enumerate(layers):
         pack_projection_weight(layer.mlp.gate)
         if layer.layer_type == "linear_attention":
             pack_projection_weight(layer.linear_attn.out_proj)
+            if i and prefetch:
+                shared = layers[i - 1].mlp.experts.ascend_shared_experts
+                if shared is not None and shared.multistream_overlap:
+                    shared.prefetch_projection = layer.linear_attn.in_proj_qkvz
 
     if not model.config.tie_word_embeddings and isinstance(model.lm_head.quant_method, UnquantizedEmbeddingMethod):
         pack_projection_weight(model.lm_head)

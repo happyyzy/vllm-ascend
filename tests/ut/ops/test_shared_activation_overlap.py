@@ -196,6 +196,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         shared_cls = type("SharedExecutor", (), {name: self.namespace[name] for name in names})
         shared = shared_cls()
         shared.multistream_overlap = True
+        shared.quant_type = self.quant_type.W8A8
         shared.situ_activation = None
         shared.swiglu_limit = 0.0
         shared.layer = SimpleNamespace(
@@ -215,7 +216,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
             npu_swiglu_group_quant=Mock(return_value=(*quantized, None)),
         )
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
-        self.namespace["torch_npu"] = SimpleNamespace(npu_quant_matmul=Mock(return_value="shared_down_output"))
+        self.namespace["quant_matmul"] = Mock(return_value="shared_down_output")
         self.namespace["SITU_MX_DST_TYPE_E4M3FN"] = 1
         self.namespace["SWIGLU_MX_QUANT_MODE"] = 2
         self.namespace["PreparedLinearInput"] = lambda data, scale, dtype: (data, scale, dtype)
@@ -223,7 +224,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace["HardwareCapability"] = SimpleNamespace(FUSED_SWIGLU_TUNING_ARGS=object())
         for name, operation in vars(shared_ops).items():
             self.order.attach_mock(operation, name)
-        self.order.attach_mock(self.namespace["torch_npu"].npu_quant_matmul, "quant_down")
+        self.order.attach_mock(self.namespace["quant_matmul"], "quant_down")
         self.order.attach_mock(shared.part2, "down")
         self.order.attach_mock(shared._apply_output_gate, "output_gate")
         self.order.attach_mock(shared.apply_activation, "shared_activation")
@@ -263,13 +264,14 @@ class TestSharedActivationOverlap(unittest.TestCase):
                     submitted = self.assert_shared_schedule(
                         shared, routed, path, ["wait_event", operation, "wait_event", "quant_down", "output_gate"]
                     )
-                    self.namespace["torch_npu"].npu_quant_matmul.assert_called_once_with(
+                    self.namespace["quant_matmul"].assert_called_once_with(
                         "shared_quantized",
                         "down_weight",
                         "down_scale",
                         pertoken_scale="shared_scale",
                         bias=None,
                         output_dtype=submitted.hidden_states.dtype,
+                        shared=False,
                     )
 
     def test_shared_mxfp_activation_quant_waits_for_gmm2_and_down_waits_for_combine(self):

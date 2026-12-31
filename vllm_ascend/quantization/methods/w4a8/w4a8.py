@@ -24,11 +24,13 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -44,6 +46,10 @@ from ..registry import register_scheme
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
 _INT4_VALUES_PER_BYTE = 2
+
+# Bound the per-core sort by the route capacity of the A2 unified buffer.
+_DECODE_TOP_K = 8
+_MAX_DECODE_ROWS = 4096 // _DECODE_TOP_K
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
@@ -137,6 +143,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
+        self._local_modelslim = (
+            self.quant_method == ASCEND_QUANTIZATION_METHOD
+            and vllm_config.parallel_config.world_size == 1
+            and not vllm_config.parallel_config.enable_eplb
+            and vllm_config.lora_config is None
+            and hasattr(torch.ops._C_ascend, "w4a8_routed_decode")
+        )
+        self.overlap_shared = self._local_modelslim and get_ascend_config().multistream_overlap_shared_expert
+        self.local_routed_decode = False
         self.tp_size = (
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
@@ -220,6 +235,29 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        # The device groups repeated experts once enough routes are available.
+        if (
+            self.local_routed_decode
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 0 < x.size(0) <= _MAX_DECODE_ROWS
+            and topk_ids.size(1) == _DECODE_TOP_K
+        ):
+            out = torch.ops._C_ascend.w4a8_routed_decode(
+                x.contiguous(),
+                topk_ids.int().contiguous(),
+                topk_weights.float().contiguous(),
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w13_scale_bias,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                layer.w2_scale_bias,
+                self.overlap_shared and layer.return_with_event,
+            )
+            return FusedExpertsResult(routed_out=out)
+
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -348,6 +386,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
+            # Only the single-device ModelSlim layout provides the two
+            # packed matrices and bias corrections consumed by this kernel.
+            self.local_routed_decode = (
+                self._local_modelslim
+                and not layer.apply_router_weight_on_input
+                and layer.activation == MoEActivation.SILU
+                and not layer.moe_config.swiglu_limit
+                and layer.w13_weight.shape[0] <= 256
+                and layer.w13_weight.shape[1:] == (2048, 128)
+                and layer.w2_weight.shape[1:] == (512, 256)
+            )
 
     def process_weights_after_loading_compressed_tensors(self, layer):
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2).contiguous()

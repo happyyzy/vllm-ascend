@@ -102,7 +102,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910b" AND RUN_MODE STREQUAL "npu")
-  foreach(OP_PATH gmm/small_projection)
+  foreach(OP_PATH gmm/small_projection gmm/w4a8_decode)
     get_filename_component(OP_NAME ${OP_PATH} NAME)
     set(OP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc/${OP_PATH})
     set(OP_OBJ ${CMAKE_CURRENT_BINARY_DIR}/${OP_NAME}.o)
@@ -111,7 +111,9 @@ if(SOC_VERSION MATCHES "ascend910b" AND RUN_MODE STREQUAL "npu")
               -fPIC -c ${OP_DIR}/kernel.asc -o ${OP_OBJ}
       DEPENDS ${OP_DIR}/kernel.asc ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gmm/quantize_row.h
               ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/hardware.h
-              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/a2_decode.h VERBATIM)
+              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/a2_decode.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/a2_sort.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gmm/w4a8_decode/layout.h VERBATIM)
     target_sources(vllm_ascend_C PRIVATE ${OP_OBJ} ${OP_DIR}/torch_adapter.cpp)
   endforeach()
   target_link_libraries(vllm_ascend_C PRIVATE ascendc_runtime runtime profapi)

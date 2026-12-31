@@ -63,6 +63,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         )
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
+            "HAS_TRITON": False,
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
@@ -79,6 +80,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.paths = self.namespace["SharedExpertMLPPath"]
         executor_cls = type("Executor", (), {name: self.namespace[name] for name in names})
         self.executor = executor_cls()
+        self.executor.prefetch_projection = None
         scheme = self.scheme_cls()
         scheme.dynamic_mx_quant_scale_alg = 0
         scheme.group_size = 32

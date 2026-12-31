@@ -124,6 +124,25 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        # One row per vector block. Keep larger batches on the native router.
+        self._max_router_rows = 0
+        if (
+            top_k == 8
+            and self.num_logical_experts == global_num_experts
+            and 8 <= global_num_experts <= 256
+            and global_num_experts % 8 == 0
+            and scoring_func == "softmax"
+            and renormalize
+            and num_expert_group in (None, 1)
+            and topk_group in (None, 1)
+            and e_score_correction_bias is None
+            and routed_scaling_factor == 1.0
+            and hasattr(torch.ops._C_ascend, "route_top8")
+        ):
+            from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+            init_device_properties_triton()
+            self._max_router_rows = 3 * get_vectorcore_num()
         self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
         self._use_gating_top_k_with_map: bool | None = None
@@ -321,6 +340,15 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 expert_replica_routing_table=self._get_gating_map_table(),
             )
             return topk_weights, topk_ids
+        if (
+            self._max_router_rows
+            and router_logits.dtype == torch.float32
+            and router_logits.ndim == 2
+            and 0 < router_logits.size(0) <= self._max_router_rows
+            and router_logits.size(1) == self.num_logical_experts
+            and router_logits.is_contiguous()
+        ):
+            return torch.ops._C_ascend.route_top8(router_logits)
         topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
             router_logits,
             k=self.top_k,

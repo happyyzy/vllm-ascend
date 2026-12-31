@@ -32,6 +32,7 @@ from vllm.model_executor.layers.activation import (
     SwigluOAIAndMul,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -47,6 +48,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.quant_matmul import quant_matmul
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -56,6 +58,9 @@ from vllm_ascend.utils import (
     shared_expert_tp_enable,
     shared_experts_calculation_stream,
 )
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.small_gemv import GATE_TILE_ELEMENTS, apply_row_gate, dequant_gate
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
@@ -120,6 +125,9 @@ class AscendSharedExperts:
     for checkpoint compatibility while moving split/overlap execution details
     out of the runner.
     """
+
+    # Optional adjacent projection, kept as a module so reloaded weights are used.
+    prefetch_projection: torch.nn.Module | None = None
 
     def __init__(
         self,
@@ -751,12 +759,24 @@ class AscendSharedExperts:
         down_input: LinearInput,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
+        if self.prefetch_projection is not None:
+            weight = self.prefetch_projection.weight
+            torch_npu.npu_prefetch(weight, shared_out, weight.nbytes)
         return self._apply_output_gate(hidden_states, shared_out)
 
     def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if (
+                HAS_TRITON
+                and shared_out.ndim == 2
+                and shared_out.is_contiguous()
+                and shared_out.size(1) <= 4096
+                and gate_out.shape == (shared_out.size(0), 1)
+                and gate_out.dtype == shared_out.dtype == torch.bfloat16
+            ):
+                return apply_row_gate(gate_out, shared_out)
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
@@ -1058,13 +1078,14 @@ class AscendSharedExperts:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
-                gate_up = torch_npu.npu_quant_matmul(
+                gate_up = quant_matmul(
                     quantized_x,
                     self.layer.gate_up_proj.weight,
                     self.layer.gate_up_proj.weight_scale,
                     pertoken_scale=None,
                     bias=None,
                     output_dtype=torch.int32,
+                    shared=self.multistream_overlap and self.quant_type == QuantType.W4A8,
                 )
             elif path is SharedExpertMLPPath.A8_MXFP_FUSED:
                 # W4A8MXFP only: MXFP8 activations with MXFP4 weights.
@@ -1140,15 +1161,49 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        shared_out = torch_npu.npu_quant_matmul(
+        x = submitted_gate_up.hidden_states
+        down = self.layer.down_proj
+        shared = self.multistream_overlap and self.quant_type == QuantType.W4A8
+        fuse_gate = shared and self._can_dequant_gate(x, quantized_x)
+        shared_out = quant_matmul(
             quantized_x,
-            self.layer.down_proj.weight,
-            self.layer.down_proj.weight_scale,
-            pertoken_scale=swiglu_out_scale,
+            down.weight,
+            down.weight_scale,
+            pertoken_scale=None if fuse_gate else swiglu_out_scale,
             bias=None,
-            output_dtype=submitted_gate_up.hidden_states.dtype,
+            output_dtype=torch.int32 if fuse_gate else x.dtype,
+            shared=shared,
         )
-        return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
+        if fuse_gate:
+            return dequant_gate(x, self.layer.expert_gate.weight, shared_out, down.weight_scale, swiglu_out_scale)
+        return self._apply_output_gate(x, shared_out)
+
+    def _can_dequant_gate(self, x: torch.Tensor, quantized_x: torch.Tensor) -> bool:
+        from vllm_ascend.ops.linear import AscendReplicatedLinear, AscendUnquantizedLinearMethod
+
+        # Only bypass an ordinary, bias-free scalar gate. The INT8 down
+        # projection must fit in L0A and fill at least one vector tile.
+        gate = getattr(self.layer, "expert_gate", None)
+        down = self.layer.down_proj
+        width = x.size(-1)
+        return (
+            HAS_TRITON
+            and type(gate) is AscendReplicatedLinear
+            and type(gate.quant_method) is AscendUnquantizedLinearMethod
+            and gate.bias is None
+            and gate.weight.shape == (1, width)
+            and gate.weight.is_contiguous()
+            and down.weight_scale.is_contiguous()
+            and gate.weight.dtype == x.dtype == down.weight_scale.dtype == torch.bfloat16
+            and down.weight.dtype == torch.int8
+            and down.weight.size(1) == down.weight_scale.numel() == width
+            and x.ndim == 2
+            and x.is_contiguous()
+            and width <= 4096
+            and (width & (width - 1)) == 0
+            and x.numel() >= GATE_TILE_ELEMENTS
+            and quantized_x.numel() <= 65536
+        )
 
     def _run_a8_mxfp_mlp(
         self,
