@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -353,6 +356,38 @@ def _hc_combine_kernel(
     )
 
 
+def _hc_project_mix(lowrank: torch.Tensor, norm: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Keep up to four row tiles in flight. Each tile splits the rank
+    # projection between the two 32 KiB L0A banks.
+    if (
+        0 < lowrank.size(0) <= 4 * 128
+        and lowrank.size(1) == 256
+        and lowrank.stride(1) == 1
+        and norm.is_contiguous()
+        and lowrank.dtype == norm.dtype == weight.dtype == torch.bfloat16
+        and norm.size(1) % 256 == 0
+        and norm.size(1) <= 4 * 65536
+        and weight.is_contiguous()
+        and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
+    ):
+        return torch.ops._C_ascend.hc_up_mix(lowrank, norm, weight)
+    gate = torch.ops.vllm.unquantized_gemm(_hc_silu(lowrank, 4), weight, None)
+    return _hc_gate_mix(norm, gate, 4)
+
+
+def _hc_project_mix_fake(lowrank: torch.Tensor, norm: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return norm.new_empty((norm.size(0), norm.size(1) // 4))
+
+
+direct_register_custom_op(
+    op_name="qwen4_hc_project_mix",
+    op_func=_hc_project_mix,
+    fake_impl=_hc_project_mix_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
 def _validate_combine_inputs(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -554,15 +589,18 @@ def combine_final(
 def _hc_combine_norm_kernel(
     residual_ptr,
     block_output_ptr,
+    extra_ptr,
+    extra_stride: tl.constexpr,
     injection_ptr,
     weight_ptr,
     combined_ptr,
     normalized_ptr,
-    stride_residual_row,
-    stride_block_row,
-    stride_injection_row,
-    stride_combined_row,
-    stride_normalized_row,
+    stride_residual_row: tl.constexpr,
+    stride_block_row: tl.constexpr,
+    stride_injection_row: tl.constexpr,
+    stride_combined_row: tl.constexpr,
+    stride_normalized_row: tl.constexpr,
+    STREAMS: tl.constexpr,
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
@@ -571,16 +609,16 @@ def _hc_combine_norm_kernel(
     EPS: tl.constexpr,
 ) -> None:
     program = tl.program_id(0)
-    row = program // HC_COUNT
-    stream = program % HC_COUNT
+    row = program // (HC_COUNT // STREAMS)
+    stream = program % (HC_COUNT // STREAMS) * STREAMS + tl.arange(0, STREAMS)[:, None]
     inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
-    offsets = stream * GROUP_DIM + inner_offsets
-    weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
+    offsets = stream * GROUP_DIM + inner_offsets[None, :]
+    weight_offsets = inner_offsets[None, :] if WEIGHT_SHARED else offsets
 
     residual = tl.load(
         residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
+        mask=mask[None, :],
         other=0.0,
     ).to(tl.float32)
     block_output = tl.load(
@@ -588,26 +626,30 @@ def _hc_combine_norm_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
+    if extra_ptr is not None:
+        extra = tl.load(extra_ptr + row * extra_stride + inner_offsets, mask=mask, other=0.0)
+        # Match the materialized expert sum before residual injection.
+        block_output = (block_output + extra.to(tl.float32)).to(block_output_ptr.dtype.element_ty).to(tl.float32)
     if HAS_INJECTION:
         injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= 2.0 * tl.sigmoid(injection / HC_COUNT)
+        block_output = block_output[None, :] * (2.0 * tl.sigmoid(injection / HC_COUNT))
 
     # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
     combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
     tl.store(
         combined_ptr + row * stride_combined_row + offsets,
         combined,
-        mask=mask,
+        mask=mask[None, :],
     )
     combined_fp32 = combined.to(tl.float32)
-    reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32) / GROUP_DIM + EPS)
-    weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
+    reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32, axis=1) / GROUP_DIM + EPS)[:, None]
+    weights = tl.load(weight_ptr + weight_offsets, mask=mask[None, :], other=0.0)
     normalized = combined_fp32 * reciprocal_rms
     normalized += normalized * weights.to(tl.float32)
     tl.store(
         normalized_ptr + row * stride_normalized_row + offsets,
         normalized,
-        mask=mask,
+        mask=mask[None, :],
     )
 
 
@@ -618,6 +660,7 @@ def _hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    extra: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
@@ -628,15 +671,27 @@ def _hc_combine_norm(
     norm_weight_numel = int(norm_weight.numel())
     if norm_weight_numel not in (group_dim, residual_dim):
         raise ValueError(f"expected {group_dim} or {residual_dim} norm weights, got {norm_weight_numel}")
+    if extra is not None and (
+        extra.shape != block_output.shape or extra.dtype != block_output.dtype or extra.stride(-1) != 1
+    ):
+        raise ValueError("HC expert outputs must have matching shapes, dtype and contiguous channels")
     block_size = triton.next_power_of_2(group_dim)
     combined = residual.new_empty(residual.shape)
     normalized = residual.new_empty(residual.shape)
     if rows:
         injection_ptr = residual if injection_logits is None else injection_logits
         injection_stride = 0 if injection_logits is None else injection_logits.stride(0)
-        _hc_combine_norm_kernel[(rows * hc_count,)](
+        # Keep separate RMS reductions while sharing the incoming activation.
+        # Pack two pairs per worker if pairs alone need another vector wave.
+        init_device_properties_triton()
+        streams = 2 if hc_count % 2 == 0 and 2 * block_size <= 4096 else 1
+        if hc_count % 4 == 0 and 4 * block_size <= 8192 and rows * (hc_count // 2) > get_vectorcore_num():
+            streams = 4
+        _hc_combine_norm_kernel[(rows * (hc_count // streams),)](
             residual,
             block_output,
+            extra,
+            extra.stride(0) if extra is not None else 0,
             injection_ptr,
             norm_weight,
             combined,
@@ -646,6 +701,7 @@ def _hc_combine_norm(
             injection_stride,
             combined.stride(0),
             normalized.stride(0),
+            STREAMS=streams,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection_logits is not None,
@@ -686,8 +742,9 @@ def _hc_combine_norm_fake(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    extra: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del block_output, injection_logits, norm_weight, eps, hc_count
+    del block_output, injection_logits, norm_weight, eps, hc_count, extra
     return residual.new_empty(residual.shape), residual.new_empty(residual.shape)
 
 

@@ -587,6 +587,16 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        # The NZ decoder reuses the input across all vocabulary columns
+        # when the BF16 rows, rounded up to Cube tiles, fit in 64 KiB of L0A.
+        if (
+            type(lm_head.quant_method) is UnquantizedEmbeddingMethod
+            and hidden_states.dtype == torch.bfloat16
+            and self.head_dtype in (None, hidden_states.dtype)
+            and hidden_states.ndim == 2
+            and ((hidden_states.shape[0] + 15) // 16) * 16 * hidden_states.shape[1] * 2 <= 65536
+        ):
+            return torch.ops.vllm.unquantized_gemm(hidden_states, lm_head.weight, embedding_bias)
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(

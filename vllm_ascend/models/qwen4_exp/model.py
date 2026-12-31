@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -83,6 +84,36 @@ upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
+
+
+def _prepare_decode_weights(model: torch.nn.Module) -> None:
+    """Pack local BF16 projections once, after all quantized weights are final."""
+    config = model.vllm_config
+    if (
+        config.parallel_config.world_size != 1
+        or config.lora_config is not None
+        or get_ascend_config().weight_nz_mode == 0
+        or not hasattr(torch.ops._C_ascend, "narrow_projection")
+    ):
+        return
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.ops.triton.small_gemv import pack_projection_weight
+
+    backbone = model.model
+    for module in backbone.modules():
+        if isinstance(module, AscendTextGatedResidual):
+            down = module.input_mix_weight_down_block_inject if module.use_combine else module.input_mix_weight_down
+            pack_projection_weight(down)
+    layers = backbone.layers[backbone.start_layer : backbone.end_layer]
+    for layer in layers:
+        pack_projection_weight(layer.mlp.gate)
+        if layer.layer_type == "linear_attention":
+            pack_projection_weight(layer.linear_attn.out_proj)
+
+    if not model.config.tie_word_embeddings and isinstance(model.lm_head.quant_method, UnquantizedEmbeddingMethod):
+        pack_projection_weight(model.lm_head)
 
 
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
@@ -209,6 +240,7 @@ class AscendQwen4ExpForCausalLM(upstream_model.Qwen4ExpForCausalLM):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _prepare_decode_weights(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -253,6 +285,7 @@ class AscendQwen4ExpForConditionalGeneration(_AscendVLPreprocessMixin, upstream_
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _prepare_decode_weights(self.language_model)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):

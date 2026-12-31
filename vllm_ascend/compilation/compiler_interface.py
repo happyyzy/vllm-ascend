@@ -188,6 +188,15 @@ def npugraph_ex_compile(
         _configure_backend(
             config, ascend_compilation_config, vllm_config, process_kwargs_options=_process_kwargs_options
         )
+        if (
+            vllm_config.parallel_config.world_size == 1
+            and vllm_config.model_config.architecture in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+            and hasattr(torch.ops._C_ascend, "hc_up_mix")
+            and hasattr(config, "post_grad_custom_post_pass")
+        ):
+            from .passes.qwen4 import fuse_qwen4_inputs
+
+            config.post_grad_custom_post_pass = fuse_qwen4_inputs
         import npugraph_ex.npu_fx_compiler as nfx
 
         _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm

@@ -101,6 +101,21 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(SOC_VERSION MATCHES "ascend910b" AND RUN_MODE STREQUAL "npu")
+  foreach(OP_PATH gmm/small_projection)
+    get_filename_component(OP_NAME ${OP_PATH} NAME)
+    set(OP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc/${OP_PATH})
+    set(OP_OBJ ${CMAKE_CURRENT_BINARY_DIR}/${OP_NAME}.o)
+    add_custom_command(OUTPUT ${OP_OBJ}
+      COMMAND ${ASCEND_HOME_PATH}/bin/bisheng -x asc --npu-arch=dav-2201 -O3 -std=c++17
+              -fPIC -c ${OP_DIR}/kernel.asc -o ${OP_OBJ}
+      DEPENDS ${OP_DIR}/kernel.asc ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gmm/quantize_row.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/hardware.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/include/kernel/a2_decode.h VERBATIM)
+    target_sources(vllm_ascend_C PRIVATE ${OP_OBJ} ${OP_DIR}/torch_adapter.cpp)
+  endforeach()
+  target_link_libraries(vllm_ascend_C PRIVATE ascendc_runtime runtime profapi)
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
