@@ -112,6 +112,12 @@ class AscendRMSNorm(RMSNorm):
         return x
 
 
+def gemma_scale(norm: GemmaRMSNorm) -> torch.Tensor:
+    """Scale for kernels which expect a unit-centred RMSNorm weight."""
+    scale = getattr(norm, "_unit_scale", None)
+    return 1.0 + norm.weight if scale is None else scale
+
+
 class AscendGemmaRMSNorm(GemmaRMSNorm):
     def forward_oot(
         self,
@@ -121,7 +127,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, gemma_scale(self), self.variance_epsilon)
             return x, residual
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)

@@ -47,6 +47,7 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.model_executor.models.qwen3_5 import (
@@ -60,6 +61,7 @@ from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLMultiModalProcessor,
 )
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
+from vllm.model_executor.utils import refill_derived
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
@@ -442,6 +444,10 @@ class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5
                 if layer.weight.ndim == 2:
                     pack_projection_weight(layer)
                     weights.append(layer.weight)
+            elif isinstance(layer, GemmaRMSNorm):
+                # Refill the capture-stable value on weight reload. The
+                # standalone Gemma kernel still consumes the original delta.
+                refill_derived(layer, "_unit_scale", layer.weight.detach() + 1.0)
             elif isinstance(layer, AscendMoERunner) and layer.ascend_shared_experts is not None:
                 shared = layer.ascend_shared_experts
                 shared.overlap_router_projection = isinstance(
