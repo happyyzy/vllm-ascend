@@ -275,7 +275,7 @@ def fa3(monkeypatch):
         "AttentionMetadataBuilder": Base,
         "AttentionImpl": Base,
         "AttentionType": NS(DECODER="decoder"),
-        "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only"),
+        "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only", FULL_AND_PIECEWISE="full_and_piecewise"),
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,

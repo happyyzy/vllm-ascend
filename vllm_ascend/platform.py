@@ -2212,19 +2212,24 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
-    if spec is None or spec.draft_model_config is None:
+    if config is None or config.model_config is None:
+        return False
+    spec = config.speculative_config
+    if spec is not None and spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
 
     local_glm_dflash = (
-        spec.method == "dflash"
+        spec is not None
+        and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
         and not getattr(selector, "use_pcp", False)
     )
-    if config is None or config.model_config is None:
-        return False
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (
+        local_glm_dflash
+        or _uses_qwen_fa3(config)
+        or (spec is not None and (_uses_minimax_fa3(config) or _uses_step5_fa3(config)))
+    ):
         return False
     return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
         config,
@@ -2262,6 +2267,9 @@ def _uses_minimax_fa3(config) -> bool:
 
 def _uses_qwen_fa3(config: VllmConfig) -> bool:
     from vllm.compilation import backends
+
+    if config.speculative_config is None:
+        return backends.model_tag == "backbone" and uses_qwen_gdn_input_replay(config)
 
     architectures = config.model_config.hf_config.architectures or ()
     if (

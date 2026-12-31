@@ -50,6 +50,8 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 
 class AscendFlashAttentionBackend(AttentionBackend):
+    # The device scheduler refreshes every tile plan in the same storage.
+    static_graph_params = True
     accept_output_buffer = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
@@ -164,8 +166,11 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         self.capture_query_len = None
-        if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
-            speculative = vllm_config.speculative_config
+        mode = vllm_config.compilation_config.cudagraph_mode
+        # A full, non-speculative decode always has one query per request.
+        # Piecewise prompt batches still use their live maximum query length.
+        speculative = vllm_config.speculative_config
+        if mode == CUDAGraphMode.FULL_DECODE_ONLY or (mode == CUDAGraphMode.FULL_AND_PIECEWISE and not speculative):
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
         self.block_size = kv_cache_spec.block_size
         # Deduplicate layer parameters so identical layers share one tiling call.
