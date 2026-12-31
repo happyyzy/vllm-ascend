@@ -10,7 +10,7 @@
 
 extern "C" void run_gdn_decode(void* stream, int rows, int xs, int as, int bs, int64_t stride, int slots,
                                int index_stride, int64_t cs, int cn, int zs, float eps, int blocks, void** p,
-                               int block_size, int steps);
+                               int block_size, int steps, bool silu);
 
 extern "C" void materialize_gdn_run(void* stream, int rows, int decodes, int slots, int64_t stride, int step,
                                     float* state, float* updates, int* indices, int* seq_lens, int block_size);
@@ -40,7 +40,7 @@ void gdn_decode(const Tensor& qkv, const Tensor& a, const Tensor& b, const Tenso
                 const Tensor& state, const Tensor& index, const Tensor& lengths, const Tensor& conv, const Tensor& taps,
                 const Tensor& conv_index, const Tensor& gate, const Tensor& gamma, double eps, const Tensor& out,
                 const std::optional<Tensor>& updates, const std::optional<Tensor>& seq_lens, int64_t block_size,
-                const std::optional<Tensor>& accepted) {
+                const std::optional<Tensor>& accepted, bool silu) {
   constexpr int heads = a2::gdn::Heads, dim = a2::gdn::Dim, width = 2 * heads * dim;
   const auto rows = qkv.size(0), requests = index.size(0);
   const auto steps = accepted ? index.size(1) : 1;
@@ -106,7 +106,7 @@ void gdn_decode(const Tensor& qkv, const Tensor& a, const Tensor& b, const Tenso
   auto blocks = std::min<int64_t>(rows * heads, a2::vector_count(qkv));
   at_npu::native::OpCommand::RunOpApiV2("GdnDecode", [=]() mutable -> int {
     run_gdn_decode(stream, requests, xs, as, bs, ss, slots, is, cs, cn, zs, eps, blocks, params.data(), block_size,
-                   steps);
+                   steps, silu);
     return 0;
   });
 }
@@ -135,13 +135,13 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "gdn_decode(Tensor qkv, Tensor a, Tensor b, Tensor a_log, Tensor dt_bias, Tensor(a!) state, "
       "Tensor indices, Tensor lengths, Tensor(b!) conv, Tensor taps, Tensor conv_index, Tensor gate, "
       "Tensor gamma, float eps, Tensor(c!) out, Tensor(d!)? updates=None, Tensor? seq_lens=None, "
-      "int block_size=0, Tensor? accepted=None) -> ()");
+      "int block_size=0, Tensor? accepted=None, bool silu=False) -> ()");
   ops.impl("gdn_decode", at::kPrivateUse1, gdn_decode);
   ops.impl("gdn_decode", at::kMeta,
            [](const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
               const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double,
               const Tensor&, const std::optional<Tensor>&, const std::optional<Tensor>&, int64_t,
-              const std::optional<Tensor>&) {});
+              const std::optional<Tensor>&, bool) {});
   ops.def(
       "gdn_materialize(Tensor(a!) state, Tensor(b!) updates, Tensor indices, "
       "Tensor seq_lens, int decodes, int block_size) -> ()");

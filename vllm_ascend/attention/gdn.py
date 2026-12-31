@@ -88,23 +88,29 @@ def _project_gdn_inputs(
 
 
 def _supports_packed_gdn(layer: nn.Module) -> bool:
-    """Check the W8 projection and recurrent layout before graph capture."""
+    """Check the packed QKVZ and recurrent layout before graph capture."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
     from vllm_ascend.quantization.methods.w8a8 import AscendW8A8DynamicLinearMethod
 
     if hasattr(layer, "in_proj_qkv") or layer.gqa_interleaved_layout:
         return False
 
     ba = layer.in_proj_ba
+    projection = layer.in_proj_qkvz.quant_method
     return (
         layer.tp_size == 1
         and hasattr(layer, "_recurrent_dt_bias_fp32")
         and layer.A_log.dtype == torch.float32
         and layer.vllm_config.lora_config is None
         and hasattr(torch.ops._C_ascend, "gdn_decode")
-        and type(getattr(layer.in_proj_qkvz.quant_method, "quant_method", None)) is AscendW8A8DynamicLinearMethod
+        and (
+            type(getattr(projection, "quant_method", None)) is AscendW8A8DynamicLinearMethod
+            or isinstance(projection, UnquantizedLinearMethod)
+        )
         and (layer.num_k_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim) == (16, 32, 128, 128)
         and layer.norm.norm_before_gate
-        and layer.norm.activation == "sigmoid"
+        and layer.norm.activation in ("sigmoid", "silu")
         and layer.activation
         and layer.conv1d.bias is None
         and layer.conv_kernel_size == 4
@@ -467,6 +473,7 @@ def _run_packed_prefix(layer, metadata, qkv, a, b, gate, output) -> int:
             metadata.gdn_seq_lens if updates is not None else None,
             layer.kv_cache.update_block_size if updates is not None else 0,
             history.num_accepted_tokens if verify else None,
+            layer.norm.activation == "silu",
         )
         return count
 
@@ -689,6 +696,7 @@ def _prefill_gdn(layer, attn_metadata, qkv, gates, raw_beta, raw_prefill_qkv, *,
     )
     chunk_io = (
         fused_output is not None
+        and layer.norm.activation == "sigmoid"
         and fusion
         and fla_gdn_prefill_op is not None
         and ssm_state.dtype == torch.float32
@@ -999,10 +1007,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         if pcp_group is None and hidden_states.dtype == torch.bfloat16 and _supports_packed_gdn(self):
-            quantized, scale, ba, core_attn_out = torch.ops._C_ascend.gdn_project_quantize(
-                hidden_states, self.in_proj_ba.weight
-            )
-            mixed_qkvz, _ = self.in_proj_qkvz(PreparedLinearInput(quantized, scale, hidden_states.dtype))
+            if self.in_proj_qkvz.weight.dtype == torch.bfloat16:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                ba, _ = self.in_proj_ba(hidden_states)
+                core_attn_out = hidden_states.new_zeros((hidden_states.size(0), self.num_v_heads, self.head_v_dim))
+            else:
+                quantized, scale, ba, core_attn_out = torch.ops._C_ascend.gdn_project_quantize(
+                    hidden_states, self.in_proj_ba.weight
+                )
+                mixed_qkvz, _ = self.in_proj_qkvz(PreparedLinearInput(quantized, scale, hidden_states.dtype))
             torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed_qkvz, ba, core_attn_out, self.prefix)
         else:
             mixed_qkv, z, b, a = _project_gdn_inputs(self, hidden_states)
