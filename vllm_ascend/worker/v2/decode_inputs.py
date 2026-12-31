@@ -58,3 +58,50 @@ class DecodeInputGraphs:
                 inputs = prepare_inputs(batch, self.req_states)
             self.graphs[rows] = _CapturedInputs(graph, batch.idx_mapping, live, inputs)
         return metadata, None
+
+
+class HybridDecodeInputs:
+    """Replay device input construction without retaining a request's host state."""
+
+    def init_decode_inputs(self, vllm_config, *, allow_mtp: bool = False) -> None:
+        self.input_graphs: DecodeInputGraphs | None = None
+        self._replayed_inputs: dict[str, Any] | None = None
+        parallel = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        self._local_inputs = (
+            parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and vllm_config.kv_transfer_config is None
+            and (spec is None or (allow_mtp and spec.method == "mtp"))
+        )
+        self._fixed_acceptance = self._local_inputs and not vllm_config.num_speculative_tokens
+        self.input_graph_query_len = vllm_config.num_speculative_tokens + 1 if self._local_inputs else 0
+
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs) -> dict[str, Any]:
+        self._replayed_inputs = None
+        if self.input_graphs is None:
+            return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        self.attn_metadata, self._replayed_inputs = self.input_graphs.prepare(
+            input_batch, cudagraph_mode, super().prepare_attn, super().prepare_inputs, *args, **kwargs
+        )
+        return self.attn_metadata
+
+    def prepare_inputs(self, input_batch, req_states):
+        if self._replayed_inputs is not None:
+            return self._replayed_inputs
+        return super().prepare_inputs(input_batch, req_states)
+
+    def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
+        # With exact local lengths we can prove the running Mamba page did
+        # not change. Its previous last token and the current suffix must
+        # both fit after the start of the same page.
+        if self._fixed_acceptance and self._align_mode and not input_batch.is_dummy:
+            last = input_batch.seq_lens_np[: input_batch.num_reqs] - 1
+            if (last % self.cache_config.mamba_block_size >= input_batch.num_scheduled_tokens).all():
+                return
+        super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
+
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        # Without drafts the acceptance count stays at its initial value
+        # of one, including for prompt chunks that sample no token.
+        if not self._fixed_acceptance:
+            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)

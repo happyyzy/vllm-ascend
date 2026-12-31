@@ -39,9 +39,11 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.attention_v1 import AscendMetadata
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.decode_inputs import HybridDecodeInputs
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -598,4 +600,26 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 metadata[layer_name] = updated
         for updater, writes in graph_writes.items():
             updater.apply(writes)
+        return metadata
+
+
+class AscendQwenGDNModelState(HybridDecodeInputs, AscendMambaHybridModelState):
+    """Qwen GDN with dense attention using the current host lengths for FIA."""
+
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
+        self.init_decode_inputs(vllm_config)
+
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
+        metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        if self._replayed_inputs is not None:
+            # Only unpadded, one-token decodes replay here. The row boundaries
+            # stay fixed but FIA/PA must see the new lengths in scheduler order.
+            lengths = input_batch.seq_lens_np[: input_batch.num_reqs]
+            cpu = torch.from_numpy(lengths)
+            values = lengths.tolist()
+            for item in metadata.values():
+                if isinstance(item, AscendMetadata):
+                    item.seq_lens_cpu = item.seq_lens = cpu
+                    item.seq_lens_list = values
         return metadata

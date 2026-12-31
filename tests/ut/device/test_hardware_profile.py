@@ -64,6 +64,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.QWEN4EXP_HC_SPLIT_PROJECTIONS,
         HardwareCapability.QWEN4EXP_GDN_WEIGHT_PREFETCH,
+        HardwareCapability.QWEN_GDN_INPUT_REPLAY,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,

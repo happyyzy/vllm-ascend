@@ -2147,6 +2147,17 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
+def uses_qwen_gdn_input_replay(config: VllmConfig) -> bool:
+    """Host sequence lengths are exact for local, non-speculative Qwen MoE decode."""
+    return (
+        getattr(config.model_config, "architecture", None) == "Qwen3_5MoeForConditionalGeneration"
+        and config.parallel_config.world_size == 1
+        and config.speculative_config is None
+        and config.kv_transfer_config is None
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN_GDN_INPUT_REPLAY)
+    )
+
+
 def _validate_fa3_common_constraints(config, selector) -> bool:
     """Validate attention properties shared by every FA3 model family."""
     if config is None or config.model_config is None:

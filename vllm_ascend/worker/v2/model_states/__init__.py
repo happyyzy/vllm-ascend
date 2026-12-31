@@ -26,6 +26,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.platform import uses_qwen_gdn_input_replay
 
 
 def _has_encoder_only_layers(vllm_config: VllmConfig) -> bool:
@@ -90,8 +91,11 @@ def _resolve_ascend_model_state_cls(
 
         from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
             AscendMambaHybridModelState,
+            AscendQwenGDNModelState,
         )
 
+        if uses_qwen_gdn_input_replay(vllm_config):
+            return AscendQwenGDNModelState
         return AscendMambaHybridModelState
 
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
