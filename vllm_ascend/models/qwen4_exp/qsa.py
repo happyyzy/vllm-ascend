@@ -789,10 +789,6 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
-
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):

@@ -431,6 +431,7 @@ def cpu_token_to_req(monkeypatch):
         return out[:num_tokens]
 
     monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
 
 
 @pytest.mark.parametrize("full_graph, expected_rows", [(True, 56), (False, 52)])

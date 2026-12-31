@@ -524,10 +524,15 @@ class AscendCircularBufferSpec(CircularBufferSpec):
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
 
 
+class QsaRingSpec(CircularBufferSpec):
+    """Request-local raw keys stored outside the shared K/V and GDN pages."""
+
+
 def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager, QsaRingManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
+    KVCacheSpecRegistry.register(QsaRingSpec, QsaRingManager)
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendCircularBufferSpec,
         manager_class=AscendCircularBufferManager,

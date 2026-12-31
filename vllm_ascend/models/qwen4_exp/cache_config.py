@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from typing import Final
 
 import regex as re
@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import (
+    QsaRingSpec,
     get_kv_cache_compression_ratio,
 )
 
@@ -298,7 +299,9 @@ def build_qwen4_kv_cache_layout(
         cursor = round_up(cursor, alignment)
         regions.append(SlabRegion(name, cursor, page_size, num_blocks))
         cursor += page_size * num_blocks
-    slot_backing_size = round_up(cursor, alignment)
+    # Each slot starts a new set of KV pages and recurrent states.
+    # A short raw-key ring can otherwise misalign every later DMA row.
+    slot_backing_size = round_up(cursor, math.lcm(alignment, 512))
 
     # PP can expose QSA owners from only one stage while one state group
     # contains owners aggregated across stages.  State groups have disjoint
@@ -558,11 +561,13 @@ def _merge_qsa_composite_groups(
 def _merge_mamba_state_groups(
     groups: list[KVCacheGroupSpec],
     slot_count: int,
+    *,
+    local_state: bool = False,
 ) -> list[KVCacheGroupSpec]:
     """Pack compatible state layers into groups bounded by the QSA slot count.
 
     Each group gets a separate scheduler block table and reuses slot ordinals.
-    Geometry and draft/target boundaries remain separate allocation domains.
+    PLE has private storage and can follow a compatible GDN block table.
     """
     buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
     for index, group in enumerate(groups):
@@ -575,18 +580,36 @@ def _merge_mamba_state_groups(
         if not all(isinstance(member, MambaSpec) for member in members.values()):
             continue
         for name, member in members.items():
+            # With one local rank the replicated PLE and sharded GDN have
+            # identical placement. KV transfer still needs the original flag.
+            if local_state and member.tp_replicated:
+                member = replace(member, tp_replicated=False)
             key = (member, group.is_eagle_group)
+            if local_state:
+                for spec, draft in buckets:
+                    if draft == group.is_eagle_group and spec.mamba_cache_mode == member.mamba_cache_mode:
+                        if UniformTypeKVCacheSpecs.is_uniform_type({"a": spec, "b": member}):
+                            key = (spec, draft)
+                            break
             buckets.setdefault(key, []).append((index, name, member))
     replacements: dict[int, list[KVCacheGroupSpec]] = {}
     drop: set[int] = set()
     for members in buckets.values():
         first = members[0][0]
         drop.update(index for index, _, _ in members)
-        # Interleave layers in model order while keeping each group within the slot limit.
         members.sort(key=lambda member: _owner_sort_key(member[1]))
-        num_groups = cdiv(len(members), slot_count)
+        # PLE does not consume a shared QSA slot. Distribute shared owners
+        # first so alternating GDN and PLE layers cannot overfill one group.
+        shared, private = [], []
+        for member in members:
+            if local_state and len(member[2].shapes) == 1:
+                private.append(member)
+            else:
+                shared.append(member)
+        num_groups = max(1, cdiv(len(shared), slot_count))
         for i in range(num_groups):
-            chunk = members[i::num_groups]
+            chunk = shared[i::num_groups] + private[i::num_groups]
+            chunk.sort(key=lambda member: _owner_sort_key(member[1]))
             specs = {name: spec for _, name, spec in chunk}
             uniform = UniformTypeKVCacheSpecs.from_specs(specs)
             assert uniform is not None
@@ -631,8 +654,16 @@ def get_qwen4_exp_kv_cache_groups(
     if owners is None:
         return None
     groups = get_default_groups(vllm_config, kv_cache_spec)
+    if vllm_config.kv_transfer_config is None:
+        # The raw-key ring lives in r4. Only external transfers can outlive
+        # the request and require deferred release through the shared pool.
+        kv_cache_spec = kv_cache_spec.copy()
+        for name in owners[2]:
+            spec = kv_cache_spec[name]
+            kv_cache_spec[name] = QsaRingSpec(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
     groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
-    groups = _merge_mamba_state_groups(groups, len(owners[0]))
+    local_state = vllm_config.parallel_config.tensor_parallel_size == 1 and vllm_config.kv_transfer_config is None
+    groups = _merge_mamba_state_groups(groups, len(owners[0]), local_state=local_state)
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
         len(owners[0]) + len(owners[1]),

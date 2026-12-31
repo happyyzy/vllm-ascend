@@ -796,7 +796,7 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         calls.append((config, input_specs))
         return original_groups
 
-    config = object()
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1), kv_transfer_config=None)
     groups = get_qwen4_exp_kv_cache_groups(config, specs, upstream)
     assert calls == [(config, specs)]
     assert groups is not None
@@ -809,6 +809,19 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         layout.slot_count * layout.slot_backing_size
         + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
     )
+
+
+def test_local_ple_shares_gdn_block_ids_only_for_compatible_state_lifetimes():
+    specs = _ungrouped_qwen_specs()
+    gdn = specs["model.layers.0.linear_attn"]
+    ple = replace(specs["model.ple"], page_size_padded=gdn.page_size_bytes)
+    groups = [KVCacheGroupSpec(["gdn"], gdn), KVCacheGroupSpec(["ple"], ple)]
+    assert _merge_mamba_state_groups(groups, 1) == groups
+    (packed,) = _merge_mamba_state_groups(groups, 1, local_state=True)
+    assert packed.layer_names == ["gdn", "ple"]
+    assert packed.kv_cache_spec.kv_cache_specs["ple"].shapes == ple.shapes
+    groups[1] = KVCacheGroupSpec(["ple"], replace(ple, num_speculative_blocks=0))
+    assert len(_merge_mamba_state_groups(groups, 1, local_state=True)) == 2
 
 
 @pytest.mark.parametrize("override", [None, 7])

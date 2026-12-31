@@ -59,16 +59,24 @@ def _prepare_qsa_gbsa_rows_kernel(
     valid = (columns < GROUPS) & (group >= 0) & (group < visible // 4)
     count = tl.sum(valid.to(tl.int32), 0)
     if tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
-        # LI-v2 packing normally already has a valid prefix. Preserve its
-        # selected-group order directly, without sorting or a prefix scan.
-        packed = group
+        # LI-v2 selects distinct groups. A complete row is already known.
+        # Order sparse top-k rows by page so GBSA can merge adjacent reads.
+        packed = tl.where(valid & (count == visible // 4), columns, group)
+        if GROUPS > 1:
+            if (count == GROUPS) & (count < visible // 4):
+                keys = tl.where(columns < GROUPS, group, visible // 4)
+                # A2 has no int32 sort. Map all 29-bit group IDs to positive
+                # normal floats by their bits, preserving IDs above 2**24.
+                keys = (keys + (1 << 23)).to(tl.float32, bitcast=True)
+                ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1)
+                packed = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - (1 << 23)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
     else:
         # Use the native scan: gather-based scans can miscompile on Triton-Ascend 3.6.
         prefix = tl.cumsum(valid.to(tl.int32), 0)
         destination = tl.where(valid, prefix - 1, count + columns - prefix)
-        packed = group
+        packed = tl.where(valid & (count == visible // 4), destination, group)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + destination, packed, columns < GROUPS)
     # The operator adds the incomplete visible group implicitly. Counts and
