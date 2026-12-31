@@ -47,6 +47,8 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
@@ -61,6 +63,7 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
@@ -414,6 +417,40 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
+    def process_weights_after_loading(self) -> None:
+        """Prepare the text decoder once, after ModelSlim has fixed the weight layouts."""
+        model = self.language_model
+        config = model.vllm_config
+        if (
+            config.parallel_config.world_size != 1
+            or config.lora_config is not None
+            or config.parallel_config.enable_eplb
+            or not get_ascend_config().weight_nz_mode
+            or not hasattr(torch.ops._C_ascend, "narrow_projection")
+        ):
+            return
+
+        from vllm_ascend.device_allocator.weight_pages import pack_weight_pages
+        from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+        from vllm_ascend.ops.triton.small_gemv import pack_projection_weight
+        from vllm_ascend.quantization.methods.w8a8 import AscendW8A8DynamicFusedMoEMethod
+
+        weights = []
+        for layer in model.model.layers.modules():
+            if isinstance(layer, LinearBase) and isinstance(layer.quant_method, UnquantizedLinearMethod):
+                if layer.weight.ndim == 2:
+                    pack_projection_weight(layer)
+                    weights.append(layer.weight)
+            elif isinstance(layer, AscendRoutedExperts):
+                scheme = getattr(layer.quant_method, "quant_method", None)
+                if type(scheme) is AscendW8A8DynamicFusedMoEMethod:
+                    weights.extend((layer.w13_weight, layer.w2_weight))
+        if not model.config.tie_word_embeddings and isinstance(model.lm_head.quant_method, UnquantizedEmbeddingMethod):
+            pack_projection_weight(model.lm_head)
+            weights.append(model.lm_head.weight)
+        if not model.model_config.enable_sleep_mode:
+            pack_weight_pages(weights)
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)
