@@ -77,9 +77,15 @@ def build_qsa_request_plan(
     requests_tuple = tuple(requests)
     union_requests: list[list[QSARequest]] = []
     decode_spans: list[tuple[int, int]] = []
+    # A verification suffix can share a union tile across its queries.
+    # Pack it with the prefills in one launch, keeping each request's mask
+    # and page table. Single-position decode has no intra-request reuse.
+    share_union = any(r.is_prefill for r in requests) and all(
+        r.is_prefill or r.query_end - r.query_start > 1 for r in requests
+    )
     for request in requests_tuple:
         start = request.query_start
-        if request.is_prefill:
+        if request.is_prefill or share_union:
             if union_requests and union_requests[-1][-1].query_end == start:
                 union_requests[-1].append(request)
             else:

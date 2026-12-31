@@ -119,6 +119,11 @@ def test_union_batches_do_not_include_decode_rows(implementation):
     ]
 
 
+def test_verification_and_prefill_share_one_union_launch(implementation):
+    calls = run_stub_batch(implementation, [False, True, False], [2, 13, 3], [4096, 13, 8192])
+    assert calls == [("union_batch", list(range(18)))]
+
+
 def test_union_group_row_map_pads_each_request_independently(implementation):
     actual = implementation["build_qsa_union_group_row_map"]((0, 5, 12, 20))
     assert actual == (

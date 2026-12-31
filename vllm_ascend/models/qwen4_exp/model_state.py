@@ -57,6 +57,14 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        self._skip_spec_cpu_length_sync = False
+        parallel = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        self._local_inputs = (
+            parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and vllm_config.kv_transfer_config is None
+            and (spec is None or spec.method == "mtp")
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -82,16 +90,24 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens)
         return model_inputs
 
-    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        metadata = super().prepare_attn(*args, **kwargs)
-        cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and len(args) > 1:
-            cudagraph_mode = args[1]
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs) -> dict[str, Any]:
+        metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(
-            metadata,
-            full_graph=cudagraph_mode == CUDAGraphMode.FULL,
+            metadata, full_graph=cudagraph_mode == CUDAGraphMode.FULL, kv_lengths=self._prefill_lengths(input_batch)
         )
         return metadata
+
+    def _prefill_lengths(self, batch) -> list[int] | None:
+        """FIA accepts exact CPU lengths. Never synchronize speculative batches here."""
+        if not self._local_inputs or not batch.has_prefill or batch.is_dummy:
+            return None
+        lengths = batch.seq_lens_np[: batch.num_reqs]
+        # Optimistic lengths are upper bounds. If their sum is the number of
+        # scheduled tokens, every request starts at zero. Otherwise let sparse
+        # attention consume the rejection-corrected device lengths.
+        if self._skip_spec_cpu_length_sync and lengths.sum() != batch.num_tokens:
+            return None
+        return lengths.tolist()
 
     def _uses_global_mamba_pcp(self) -> bool:
         return True

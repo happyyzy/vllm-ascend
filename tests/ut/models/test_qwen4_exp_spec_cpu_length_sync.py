@@ -173,3 +173,15 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+def test_prefill_lengths_do_not_read_device_state_after_rejection(runner):
+    state = runner.model_state
+    state._local_inputs = True
+    state._skip_spec_cpu_length_sync = True
+    batch = NS(has_prefill=True, is_dummy=False, num_reqs=2, num_tokens=5, seq_lens_np=torch.tensor([7, 3, 0]).numpy())
+    # The first request may have rejected drafts. No device length mirror
+    # is available to the CPU when the scheduler skips its D2H copy.
+    assert state._prefill_lengths(batch) is None
+    batch.seq_lens_np[0] = 2
+    assert state._prefill_lengths(batch) == [2, 3]

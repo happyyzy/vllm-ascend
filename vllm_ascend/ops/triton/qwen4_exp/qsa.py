@@ -9,7 +9,47 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
+_MAX_ROTARY_GATHER_ROWS = 48  # One row per vector core for short MRoPE lookups.
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
+
+
+@triton.jit
+def _gather_rotary_rows(
+    cache, positions, output, stride_axis, stride_token, cache_rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+):
+    axis = tl.program_id(0)
+    token = tl.program_id(1)
+    row = tl.load(positions + axis * stride_axis + token * stride_token)
+    row = tl.minimum(tl.maximum(row, 0), cache_rows - 1).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    value = tl.load(cache + row * WIDTH + offsets, mask=offsets < WIDTH, other=0.0)
+    tl.store(output + (axis * tl.num_programs(1) + token) * WIDTH + offsets, value, mask=offsets < WIDTH)
+
+
+def gather_rotary_rows(cache: torch.Tensor, positions: torch.Tensor, output: torch.Tensor) -> None:
+    """Gather small, strided MRoPE batches directly into the replay buffer."""
+    if (
+        HAS_TRITON
+        and positions.device.type == "npu"
+        and positions.device == cache.device == output.device
+        and cache.is_contiguous()
+        and 0 < positions.numel() <= _MAX_ROTARY_GATHER_ROWS
+    ):
+        axes = positions.shape[0] if positions.ndim == 2 else 1
+        width = cache.shape[-1]
+        _gather_rotary_rows[(axes, positions.shape[-1])](
+            cache,
+            positions,
+            output,
+            positions.stride(0),
+            positions.stride(-1),
+            cache.shape[0],
+            width,
+            triton.next_power_of_2(width),
+            num_warps=1,
+        )
+    else:
+        output.copy_(cache[positions.clamp(0, cache.shape[0] - 1).contiguous()])
 
 
 @triton.jit

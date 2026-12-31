@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4Exp-only preparation moved out of the captured model forward.
+"""Qwen4Exp attention input buffers shared across layers.
 
 The common MRV2 runner intentionally remains unaware of QSA.  This adapter is
-owned by :class:`AscendQwen4ExpModelState` and prepares fixed-address inputs for
+owned by :class:`AscendQwen4ExpModelState` and binds fixed-address inputs for
 the three Qwen-specific operators that otherwise run once per layer/replay:
 GBSA tiling metadata, LightningIndexerV2 tiling metadata and the fused QSA
 MRoPE cache gather.
@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.qwen4_exp.qsa import gather_rotary_rows
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
@@ -170,56 +171,59 @@ class Qwen4ExpPreparedInputAdapter:
             positions = positions[:, :num_tokens]
         else:
             raise ValueError("QSA positions must be one- or two-dimensional")
-        prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        prepared = set()
         for layer in self._layers:
             if layer.layer_name.startswith("mtp."):
                 continue
             cache = layer.rotary_emb.cos_sin_cache
-            cache_key = (
-                cache.data_ptr(),
-                tuple(positions.shape),
-                layer.q_norm.weight.dtype,
-                layer.q_norm.weight.device,
-            )
-            prepared = prepared_by_cache.get(cache_key)
-            if prepared is not None:
-                if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
-                    layer.rotary_emb.set_prepared_cos_sin(prepared)
-                else:
-                    layer._qsa_prepared_cos_sin = prepared
-                continue
-            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
-            gathered = cache[safe_positions]
-            target_dtype = layer.q_norm.weight.dtype
-            if gathered.device != layer.q_norm.weight.device:
-                gathered = gathered.to(layer.q_norm.weight.device)
-            if gathered.dtype != target_dtype:
-                gathered = gathered.to(target_dtype)
-            key = (cache.data_ptr(), tuple(gathered.shape), gathered.dtype, gathered.device)
+            target = layer.q_norm.weight
+            key = (cache.data_ptr(), tuple(positions.shape), target.dtype, target.device)
             buffer = self._rope_buffers.get(key)
             if buffer is None:
-                buffer = torch.empty_like(gathered)
+                buffer = target.new_empty((*positions.shape, cache.shape[-1]))
                 self._rope_buffers[key] = buffer
-            buffer.copy_(gathered)
+            if key not in prepared:
+                gather_rotary_rows(cache, positions, buffer)
+                prepared.add(key)
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
-            prepared_by_cache[cache_key] = buffer
+
+    def covers_all_keys(self, lengths: list[int]) -> bool:
+        longest = max(lengths, default=0)
+        return all(layer._index_width and longest <= layer.indexer.token_topk for layer in self._layers)
 
     def prepare_attention_metadata(
         self,
         metadata: dict[str, Any],
         *,
         full_graph: bool,
+        kv_lengths: list[int] | None = None,
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
         prepared_this_step: dict[tuple[object, ...], torch.Tensor] = {}
+        # Every query sees its entire causal prefix when every layer's
+        # selection budget covers the longest sequence in this batch.
+        complete = kv_lengths and self.covers_all_keys(kv_lengths)
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
+                continue
+            # The tiled decoder reads the live page tables and slots directly.
+            if full_graph and layer.can_decode_uniform_batch(main, raw, compressed):
+                continue
+            plan = getattr(main, "qsa_request_plan", None)
+            if complete and plan and len(plan) == len(kv_lengths):
+                from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
+
+                if not hasattr(main, "qsa_causal"):
+                    mask = AttentionMaskBuilder(main.block_table.device).get_attn_mask(2048, torch.bool)
+                    # Each QSA page contains two panels in K, V order.
+                    pages = main.block_table[: len(plan)] * 2
+                    main.qsa_causal = ([r.query_end for r in plan], kv_lengths, pages, mask)
                 continue
             self._prepare_lightning(
                 layer,

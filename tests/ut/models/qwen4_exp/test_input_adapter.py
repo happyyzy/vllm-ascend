@@ -16,6 +16,13 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+    kernels = source.parents[2] / "ops/triton/qwen4_exp/qsa.py"
+    gather = next(
+        node
+        for node in ast.parse(kernels.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "gather_rotary_rows"
+    )
+    module.body.append(gather)
     calls = {"li": 0, "gbsa": 0}
 
     def lightning_metadata(*args, **kwargs):
@@ -39,6 +46,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "torch": torch,
         "os": os,
         "Any": object,
+        "HAS_TRITON": False,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
@@ -50,6 +58,9 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
 
 
 class AscendQwen4ExpQSAAttention:
+    def can_decode_uniform_batch(self, main, raw, compressed):
+        return False
+
     def __init__(self):
         self.layer_name = "model.layers.0.self_attn"
         # The adapter attaches this fixed-address buffer before model replay.
@@ -372,7 +383,10 @@ def _load_model_state_prepare_inputs(base_cls):
     namespace = {"_Base": base_cls, "Any": object}
     compiled = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
     exec(compile(compiled, str(source), "exec"), namespace)
-    return namespace["_TestState"]
+    state = namespace["_TestState"]
+    state._replayed_inputs = None
+    state._full_graph = False
+    return state
 
 
 class _PreparedPositionRecorder:
