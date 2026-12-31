@@ -124,6 +124,28 @@ def _prepare_decode_weights(model: torch.nn.Module) -> None:
 
     if not model.config.tie_word_embeddings and isinstance(model.lm_head.quant_method, UnquantizedEmbeddingMethod):
         pack_projection_weight(model.lm_head)
+    if not model.model_config.enable_sleep_mode:
+        _place_weight_pages(model)
+
+
+def _place_weight_pages(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from vllm_ascend.device_allocator.weight_pages import pack_weight_pages
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+
+    weights = []
+    for layer in model.modules():
+        if isinstance(layer, AscendRoutedExperts):
+            scheme = getattr(layer.quant_method, "quant_method", None)
+            if getattr(scheme, "local_routed_decode", False):
+                weights.extend((layer.w13_weight, layer.w2_weight))
+        elif isinstance(layer, (LinearBase, ParallelLMHead)):
+            weight = getattr(layer, "weight", None)
+            if weight is not None and weight.ndim == 2:
+                weights.append(weight)
+    pack_weight_pages(weights)
 
 
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:

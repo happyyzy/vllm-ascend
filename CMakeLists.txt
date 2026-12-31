@@ -102,6 +102,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910b" AND RUN_MODE STREQUAL "npu")
+  target_sources(vllm_ascend_C PRIVATE csrc/device_allocator/large_pages.cpp)
   foreach(OP_PATH gmm/small_projection gmm/w4a8_decode attention/gdn_decode attention/qsa_decode)
     get_filename_component(OP_NAME ${OP_PATH} NAME)
     set(OP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc/${OP_PATH})
